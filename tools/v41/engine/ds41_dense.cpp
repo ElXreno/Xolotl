@@ -431,6 +431,8 @@ struct Ds41Dense::Impl {
     // STRATA_ATTN_AHEAD: finish_predict_attn queued layer ahead_il's attention graph + readbacks (-1 = none); ev_pred
     // marks its prediction readback
     int ahead_il = -1;
+    int64_t ahead_n = 0;
+    bool ahead_shexp = false;
     ggml_backend_event_t ev_pred = nullptr;
     // STRATA_ATTN_TAIL: the single-token attention graphs leave the FFN hc mixes + the shared expert to a tail graph
     // (build_attn_tail) queued behind the routing readbacks; ev_route marks those readbacks.  tail_pending: a tail may
@@ -557,8 +559,8 @@ struct Ds41Dense::Impl {
     // STRATA_ATTN_AHEAD: a pass that starts (or a state change) while a layer is queued ahead drops it - a decode
     // step that failed between finish_predict_attn and its attn_router must not leave it to the next request
     void drop_ahead() {
-        tail_need = -1;   // a layer abandoned between attn_router and finish: its tail would only feed that finish
-        if (ahead_il >= 0 || tail_pending) { ggml_backend_synchronize(backend); ahead_il = -1; tail_pending = false; }
+        tail_need = -1;
+        if (ahead_il >= 0 || tail_pending) { ggml_backend_synchronize(backend); ahead_il = -1; ahead_n = 0; ahead_shexp = false; tail_pending = false; }
     }
     bool upload_inputs(const int * tids, int n, int pos0, bool pack = false);
 };
@@ -687,11 +689,11 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                 if (it == byname.end()) continue;
                 const TensorInfo & c = *it->second;
                 if (a.type != c.type || a.shape.size() != 2 || c.shape.size() != 2 || a.shape[0] != c.shape[0] ||
-                    requant(a) || requant(c) || lc_type(a) >= 0 || lc_type(c) >= 0) continue;
+                    requant(a) != requant(c) || lc_type(a) >= 0 || lc_type(c) >= 0) continue;
                 fuse_kv[n] = &c;
             }
         }
-        std::set<std::string> fused;   // the attn_kv tensors made as views with their attn_q_a
+        std::set<std::string> fused;
         for (const auto & f : fuse_kv) {
             const std::string & qn = f.first;
             const TensorInfo * qi = nullptr;
@@ -700,7 +702,8 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                     if (canon(ti) == qn) { qi = &ti; break; }
             const TensorInfo & c = *f.second;
             const int64_t d = (int64_t) qi->shape[0], rq_ = (int64_t) qi->shape[1], rk = (int64_t) c.shape[1];
-            ggml_tensor * m = ggml_new_tensor_2d(w.ctx, (ggml_type) qi->type, d, rq_ + rk);
+            const ggml_type mt = requant(*qi) ? rq : (ggml_type) qi->type;
+            ggml_tensor * m = ggml_new_tensor_2d(w.ctx, mt, d, rq_ + rk);
             ggml_set_name(m, (qn.substr(0, qn.size() - 15) + "attn_qkv_a.weight").c_str());
             ggml_tensor * vq = ggml_view_2d(w.ctx, m, d, rq_, m->nb[1], 0);
             ggml_tensor * vk = ggml_view_2d(w.ctx, m, d, rk, m->nb[1], (size_t) rq_ * m->nb[1]);
@@ -1574,7 +1577,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
 
     // ---- attention hc: mixes of the block input; its pre-mix is the previous FFN's (pre_state)
     ggml_tensor * a_pre = nullptr, * a_post = nullptr, * a_comb = nullptr, * a_join = nullptr;
-    const int conc = tail ? graph_conc() : 0;   // STRATA_GRAPH_CONC (the single-token decode graphs)
+    static const int passv_conc = [] { const char * e = std::getenv("STRATA_PASSV_CONC"); return e ? std::atoi(e) : 0; }();
+    const int conc = tail ? graph_conc() : (passv_conc > 0 && !im.cpu && !im.rows_mode && n > 1 && n <= Ds41Dense::kMaxRows
+        ? ((graph_conc() & 1) | (passv_conc >= 2 ? 8 : 0)) : 0);
     ggml_tensor * xin = ggml_dsv4_hc_pre(gc, x, b.cols2(im.pre_state, HC, n, col0));             // [D, n]
     if (conc & 1) {   // the mixes on stream 1 beside the attention (forked behind xin: one root node), joined before hc_post
         std::vector<ggml_tensor *> keep;
@@ -1899,13 +1904,25 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     attn = ablate(im, gc, attn, Ds41DenseConfig::kAblAttn);
 
     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
-    ggml_tensor * h = ggml_dsv4_hc_post(gc, attn, x, a_post, a_join ? a_join : a_comb);     // [D, HC, n]
-    ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr;
-    if (!tail)
-        b.hc_mixes(h, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"),
-                   &f_pre, &f_post, &f_comb);
-    ggml_tensor * xffn = ggml_dsv4_hc_pre(gc, h, a_pre);                                        // [D, n] before its norm
-    ggml_tensor * fn = b.rms_w(xffn, im.BL(il, "ffn_norm.weight"));                             // [D, n]
+    ggml_tensor * h = ggml_dsv4_hc_post(gc, attn, x, a_post, a_join ? a_join : a_comb);
+    ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr, * f_join = nullptr;
+    ggml_tensor * xffn = ggml_dsv4_hc_pre(gc, h, a_pre);
+    if (!tail) {
+        if (conc & 8) {
+            std::vector<ggml_tensor *> f_keep;
+            b.hc_mixes(ggml_dsv41_stream(gc, h, 0, 1, &xffn, 1), im.BL(il, "hc_ffn_fn.weight"),
+                       im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"), &f_pre, &f_post, &f_comb, &f_keep);
+            ggml_tensor * fp[2] = { f_pre, f_post };
+            ggml_tensor * fe = ggml_dsv41_stream(gc, f_comb, 1, 1, fp, 2);
+            ggml_build_forward_expand(gf, fe);
+            f_keep.push_back(h);
+            f_join = ggml_dsv41_stream(gc, fe, 2, 1, f_keep.data(), (int) f_keep.size());
+        } else {
+            b.hc_mixes(h, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"),
+                       &f_pre, &f_post, &f_comb);
+        }
+    }
+    ggml_tensor * fn = b.rms_w(xffn, im.BL(il, "ffn_norm.weight"));
 
     // ---- router (model.py Gate): sqrt(softplus), top-k on score + bias, weights from the raw scores
     ggml_tensor * rl = ggml_mul_mat(gc, router_w(gc, im.BL(il, "ffn_gate_inp.weight"), fn->ne[1]), fn);
@@ -1917,7 +1934,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // tiny kernels per layer with --vision, 8 without.  The smart / margin selections keep the composite.
     // STRATA_ROUTE_COMPOSITE=1: the composite.
     static const bool route_composite = std::getenv("STRATA_ROUTE_COMPOSITE") != nullptr;
-    const bool route_op = !route_composite && !smart_router() && rb_margin < 0.0f;
+    const bool route_op = !route_composite && !smart_router() && rb_margin < 0.0f &&
+                          !(route_fuse() && !im.cpu && (!im.vision || !im.i_img || route_fuse_vl()));
 #else
     const bool route_op = false;
 #endif
@@ -2014,7 +2032,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     cps.emplace_back(h, b.cols3(im.hap, D, HC, n, col0));
     if (!tail) {
         cps.emplace_back(f_post, b.cols2(im.post_f, HC, n, col0));
-        cps.emplace_back(ggml_reshape_3d(gc, f_comb, HC, HC, n), b.cols3(im.comb_f, HC, HC, n, col0));
+        cps.emplace_back(ggml_reshape_3d(gc, f_join ? f_join : f_comb, HC, HC, n), b.cols3(im.comb_f, HC, HC, n, col0));
     }
     if (se) cps.emplace_back(se, b.cols2(im.shexp, D, n, col0));
     // fn / ids / wts as their own copies (not batched into COPIES_OP): STRATA_RB_HOOK reads them by tensor
@@ -3955,15 +3973,31 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     Impl & im = *p_;
     const int64_t n = im.n;
     if (!tail_flush(im)) return false;   // (STRATA_ATTN_TAIL=2: a previous layer's tail never queued - not on the decode path)
-    if (im.ahead_il >= 0) {   // STRATA_ATTN_AHEAD: finish_predict_attn already queued a layer's graph + readbacks
+    if (im.ahead_il >= 0) {
         const int a = im.ahead_il;
+        const int64_t an = im.ahead_n;
+        const bool ash = im.ahead_shexp;
         im.ahead_il = -1;
-        if (a == il && n == 1 && im.tail_on) {   // STRATA_ATTN_TAIL: its tail goes behind them; wait the readbacks only
-            if (im.tail_in) im.tail_pending = true;   // =3: the graph runs its own tail
-            else if (attn_tail_mode() >= 2) im.tail_need = il;   // the tier queues it (queue_tail) after its card side
+        im.ahead_n = 0;
+        im.ahead_shexp = false;
+        if (a == il && n == 1 && im.tail_on) {
+            if (im.tail_in) im.tail_pending = true;
+            else if (attn_tail_mode() >= 2) im.tail_need = il;
             else if (!attn_tail_queue(im, il)) return false;
-            if (im.rb_hook) { if (!rb_wait(im, im.rb_flag_route)) return false; }   // STRATA_RB_HOOK
+            if (im.rb_hook) { if (!rb_wait(im, im.rb_flag_route)) return false; }
             else ggml_backend_event_synchronize(im.ev_route);
+        } else if (a == il && an > 1 && n == an && !im.rows_mode) {
+            if (ash) {
+                im.tail_pending = true;
+                ggml_backend_event_synchronize(im.ev_route);
+            } else {
+                ggml_backend_synchronize(im.backend);
+            }
+            std::memcpy(ids, im.rb_ids, (size_t) (im.NU * n) * 4);
+            std::memcpy(wts, im.rb_wts, (size_t) (im.NU * n) * 4);
+            *fn_host = im.rb_fn;
+            if (fn_dev) *fn_dev = im.o_fn;
+            return true;
         } else {
             ggml_backend_synchronize(im.backend);
         }
@@ -3974,7 +4008,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
             if (fn_dev) *fn_dev = im.o_fn;
             return true;
         }
-        static bool warned = false;   // a caller ran another layer in between: that graph's results are dropped
+        static bool warned = false;
         if (!warned) { warned = true; std::fprintf(stderr, "ds41_dense: STRATA_ATTN_AHEAD: layer %d queued, %d asked - dropped\n", a, il); }
     }
     // Engram layer: wait the pass's reads (started in upload_inputs) before the graph that reads i_eng runs.  For the
@@ -4035,19 +4069,26 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
         ggml_backend_tensor_get_async(im.backend, im.o_xids, im.host_xids.data(), 0, (size_t) (im.NU * n) * 4);
         ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data(), 0, (size_t) (im.NU * n) * 4);
     }
-    if (tail) {   // STRATA_ATTN_TAIL: mark the readbacks, queue the tail behind them, wait the readbacks only
+    static const bool passv_ahead = env_on("STRATA_PASSV_AHEAD", false);
+    if (tail) {
         if (!hooked && !route_event(im)) return false;
-        if (im.tail_in) im.tail_pending = true;   // =3: the graph runs its own tail
-        else if (attn_tail_mode() >= 2) im.tail_need = il;   // the tier queues it (queue_tail) after its card side
+        if (im.tail_in) im.tail_pending = true;
+        else if (attn_tail_mode() >= 2) im.tail_need = il;
         else if (!attn_tail_queue(im, il)) return false;
         if (hooked) { if (!rb_wait(im, im.rb_flag_route)) return false; }
         else ggml_backend_event_synchronize(im.ev_route);
-    } else {
-        ggml_backend_synchronize(im.backend);
-    }
-    if (late && !tail) {   // queued behind the readback; the caller's tier work runs beside it, the finish graph behind it
+    } else if (late && pin && passv_ahead && !im.rows_mode && mcached && !im.la_ok && !im.la2_ok) {
+        if (!route_event(im)) return false;
         ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1, im.lp_key(il) }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
         if (!im.compute(gs, true, true)) return false;
+        im.tail_pending = true;
+        ggml_backend_event_synchronize(im.ev_route);
+    } else {
+        ggml_backend_synchronize(im.backend);
+        if (late) {
+            ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1, im.lp_key(il) }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
+            if (!im.compute(gs, true, true)) return false;
+        }
     }
     if (im.o_xids) meter_add(im, 0, n);
     std::memcpy(ids, h_ids, (size_t) (im.NU * n) * 4);
@@ -4176,6 +4217,51 @@ bool Ds41Dense::finish_predict_multi(int il, const float * routed_sum, int next_
     }
     if (!im.compute(it->second, true)) return false;
     ds41_prediction_readback(o, top_ids, im.predict_readback_scratch);
+    return true;
+}
+
+bool Ds41Dense::finish_predict_attn_multi(int il, const float * routed_sum, int next_il, int * top_ids) {
+    Impl & im = *p_;
+    if (!tail_flush(im)) return false;
+    const int64_t n = im.n;
+    static const bool passv_ahead = env_on("STRATA_PASSV_AHEAD", false);
+    if (!passv_ahead || im.ahead_il >= 0 || im.cpu || im.rows_mode || !dense_async() || !im.rb_fn || !im.rb_pred ||
+        im.o_xids || im.o_la || im.o_la2 || !pass_graphs_on(n) || n <= 1 || n > Ds41Dense::kMaxRows ||
+        next_il < 0 || next_il >= (int) im.ly.size()) {
+        return finish_predict_multi(il, routed_sum, next_il, top_ids);
+    }
+    const int64_t r = im.ly[(size_t) next_il].ratio;
+    const auto gp = im.graphs.find(Impl::GKey { next_il, 5, 0, (int) n });
+    const auto ga = im.mgraphs.find(Impl::GKey { next_il, 1, r ? im.pass_cap[r] : 0, n, im.cur_slot, im.lp_key(next_il) });
+    const bool late = shexp_late_on();
+    const auto gs = late ? im.mgraphs.find(Impl::GKey { next_il, 21, 0, n, -1, im.lp_key(next_il) }) : im.mgraphs.end();
+    if (gp == im.graphs.end() || ga == im.mgraphs.end() || (late && gs == im.mgraphs.end())) {
+        return finish_predict_multi(il, routed_sum, next_il, top_ids);
+    }
+    ggml_tensor * o = im.fpredict_out_n[{ next_il, (int) n }];
+    if (!o || !ggml_is_contiguous(o)) {
+        return finish_predict_multi(il, routed_sum, next_il, top_ids);
+    }
+    if (routed_sum) ggml_backend_tensor_set(im.routed, routed_sum, 0, (size_t) (im.D * n) * 4);
+    if (!im.compute(gp->second, true, true)) return false;
+    ggml_backend_tensor_get_async(im.backend, o, im.rb_pred, 0, (size_t) (16 * n) * 4);
+    if (!im.ev_pred) im.ev_pred = ggml_backend_event_new(ggml_backend_get_device(im.backend));
+    if (!im.ev_pred) { im.err = "finish_predict_attn_multi: no backend event"; return false; }
+    ggml_backend_event_record(im.ev_pred, im.backend);
+    if (im.ly[(size_t) next_il].eslot >= 0 && !engram_ready(im)) return false;
+    if (!im.compute(ga->second, true, true)) return false;
+    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.rb_fn, 0, (size_t) (im.D * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.rb_ids, 0, (size_t) (im.NU * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.rb_wts, 0, (size_t) (im.NU * n) * 4);
+    if (late) {
+        if (!route_event(im)) return false;
+        if (!im.compute(gs->second, true, true)) return false;
+    }
+    im.ahead_il = next_il;
+    im.ahead_n = n;
+    im.ahead_shexp = late;
+    ggml_backend_event_synchronize(im.ev_pred);
+    std::memcpy(top_ids, im.rb_pred, (size_t) (16 * n) * 4);
     return true;
 }
 
