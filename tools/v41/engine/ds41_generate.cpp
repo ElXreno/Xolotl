@@ -3752,6 +3752,15 @@ int main(int argc, char ** argv) {
             // s6 A/B: it never engages with the default --vram-lru (the LRU reorders slots, so "the tail" is not the
             // coldest experts and a batch-time admission could duplicate a saved one) - it needs --no-vram-lru for now.
             static const bool pb_graph = !(std::getenv("STRATA_PB_GRAPH") && std::atoi(std::getenv("STRATA_PB_GRAPH")) == 0);
+            static const bool keep_tight_env = std::getenv("STRATA_SERVE_KEEP_TIGHT") && std::atoi(std::getenv("STRATA_SERVE_KEEP_TIGHT")) != 0;
+            const bool keep_tight = keep_tight_env && wide;
+            auto tight_base_bytes = [](int cols, double gn) {
+                const double stage_gib = cols <= 512 ? 0.50 : cols <= 2048 ? 0.75 : 1.00;
+                const double mmq_gib = 0.65 * std::min(1.0, (double) cols / 2048.0);
+                const double tc_gib = 0.50 * stage_gib;
+                const double oh_gib = 0.35;
+                return (stage_gib + mmq_gib + tc_gib + oh_gib) * 1073741824.0 + gn;
+            };
             bool kept = false;
             if (Ds41MoeTier::keep_cache_mode() && !by_step && dh >= 2 && !(defer_vram && cache_open))
                 std::fprintf(stderr, "serve: keep-cache: not applicable (deferred VRAM %d, cache open %d)\n", (int) defer_vram,
@@ -3761,7 +3770,10 @@ int main(int argc, char ** argv) {
                 if (Ds41MoeTier::keep_cache_mode() && dh <= keep_max && !mc.cpu_only) {
                     // STRATA_SERVE_KEEP_SHORT_MIB (diagnostic): borrow that much less, to exercise the top-up below
                     static const double keep_short = std::getenv("STRATA_SERVE_KEEP_SHORT_MIB") ? std::atof(std::getenv("STRATA_SERVE_KEEP_SHORT_MIB")) : 0.0;
-                    const double need = (4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) std::min(dh, PB)) +
+                    const int graph_n = std::min(dh, SB);
+                    const double g_need_k = pb_graph ? (double) dense.span_graph_bytes(total, graph_n) : 0.0;
+                    const double need = (keep_tight ? (tight_base_bytes(dh, g_need_k) + 0.60 * 1048576.0 * (double) std::min(dh, PB))
+                                                    : (4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) std::min(dh, PB))) +
                                         a.vram_margin_gib * 1073741824.0 - keep_short * 1048576.0;
                     // STRATA_SERVE_KEEP_FIXED=1 (opt-in): the borrow follows from the batch alone - the width's need below
                     // (both terms + one segment) less the margin, plus STRATA_SERVE_KEEP_PAD_GIB (default 1.5) for what
@@ -3773,10 +3785,11 @@ int main(int argc, char ** argv) {
                     static const double keep_pad = std::getenv("STRATA_SERVE_KEEP_PAD_GIB") ? std::atof(std::getenv("STRATA_SERVE_KEEP_PAD_GIB")) : 1.5;
                     double give = 0.0;
                     if (keep_fixed) {
-                        const double g_need = pb_graph ? (double) dense.span_graph_bytes(total, SB) : 0.0;
+                        const double g_need = g_need_k;
                         give = 64.0 * 1048576.0 + keep_pad * 1073741824.0 +
-                               std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
-                                        2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need);
+                               (keep_tight ? (tight_base_bytes(dh, g_need) + 0.60 * 1048576.0 * (double) dh)
+                                           : std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
+                                                      2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need));
                     }
                     std::string kerr;
                     int64_t g = 0; bool shrink_ok = true;
@@ -3834,10 +3847,11 @@ int main(int argc, char ** argv) {
                             frb = std::min(frb, fr);
                         }
                         if (frb == std::numeric_limits<size_t>::max()) return false;
-                        const double g_need = (double) dense.span_graph_bytes(total, SB);
+                        const double g_need = (double) dense.span_graph_bytes(total, std::min(dh, SB));
+                        const double m_line = wide ? 0.44 : 0.95, m_g = wide ? 0.38 : 0.78, g_g = wide ? 4.3 : 2.5;
                         const double room = (double) frb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
-                        const double room_g = (double) frb - a.vram_margin_gib * 1073741824.0 - 2.5 * 1073741824.0 - g_need;
-                        const int64_t fit = std::min<int64_t>((int64_t) (room / (0.95 * 1048576.0)), (int64_t) (room_g / (0.78 * 1048576.0)));
+                        const double room_g = (double) frb - a.vram_margin_gib * 1073741824.0 - g_g * 1073741824.0 - g_need;
+                        const int64_t fit = std::min<int64_t>((int64_t) (room / (m_line * 1048576.0)), (int64_t) (room_g / (m_g * 1048576.0)));
                         const bool one = fit >= dh && PB >= dh;
                         if (one) std::fprintf(stderr, "serve: DSpark kept for a %d-token batch (%lld columns fit with it loaded)\n",
                                               dh, (long long) fit);
@@ -4015,7 +4029,7 @@ int main(int argc, char ** argv) {
                 // 0.78 MiB a column - and its last batch's 4.56 GiB graph left 2.33 GiB free, as the term says.  Up to
                 // the allowance (here every context up to 512K at the full width) the cap is the one it was.
                 // STRATA_PB_GRAPH=0 (pb_graph, above the keep-cache block): the line alone (diagnostics).
-                const double g_need = pb_graph ? (double) dense.span_graph_bytes(total, SB) : 0.0;   // memoized per row count
+                const double g_need = pb_graph ? (double) dense.span_graph_bytes(total, std::min(dh, SB)) : 0.0;   // memoized per row count
                 double room = 0;
                 int fit_line = 0, fit_g = 0;
                 // STRATA_WIDE_PROMPT with the cache released: a column is the state's ~0.24 MiB + the tier's parts ~0.12
@@ -4023,9 +4037,17 @@ int main(int argc, char ** argv) {
                 // tier 7.09 GiB, + the 1.5 GiB lazy prestage in the batch that runs layers 20-39 = 4.75 GiB + 0.352 MiB
                 // a column, so the graph term's fixed part is the line's 4.3 here, not 2.5.  A kept cache's batch keeps
                 // the calibrated constants.
+                const bool tight_cols = keep_tight && kept;
                 const bool wide_cols = wide && !kept;
-                const double mib_line = wide_cols ? 0.44 : 0.95, mib_g = wide_cols ? 0.38 : 0.78, gib_g = wide_cols ? 4.3 : 2.5;
+                const double mib_line = tight_cols ? 0.60 : wide_cols ? 0.44 : 0.95;
+                const double mib_g = tight_cols ? 0.60 : wide_cols ? 0.38 : 0.78;
+                const double gib_g = wide_cols ? 4.3 : 2.5;
                 auto fit_cap = [&](size_t fb) {
+                    if (tight_cols) {
+                        room = (double) fb - a.vram_margin_gib * 1073741824.0 - tight_base_bytes(dh, g_need);
+                        fit_line = fit_g = (int) std::max<int64_t>(2, (int64_t) (room / (mib_line * 1048576.0)));
+                        return std::min(PB, std::max(SB, fit_line));
+                    }
                     room = (double) fb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
                     const double room_g = (double) fb - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
                     fit_line = (int) std::max<int64_t>(2, (int64_t) (room / (mib_line * 1048576.0)));
@@ -4038,8 +4060,9 @@ int main(int argc, char ** argv) {
                 // second sweep of the expert tier, +4.1 s).  Borrow the rest once - both terms here, + one segment.
                 if (kept && pb_cap < dh && pb_cap < PB) {
                     const double need2 = a.vram_margin_gib * 1073741824.0 + 64.0 * 1048576.0 +
-                                         std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
-                                                  2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need);
+                                         (tight_cols ? (tight_base_bytes(dh, g_need) + 0.60 * 1048576.0 * (double) dh)
+                                                     : std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
+                                                                2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need));
                     int64_t more = 0;
                     std::string me;
                     for (int st = 0; st < pipe.n_stages(); ++st) {
