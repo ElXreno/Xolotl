@@ -3412,6 +3412,11 @@ int main(int argc, char ** argv) {
                         std::string restored_identity = request_prefix_identity;
                         Ds41PersistentBoundary state;
                         std::string error;
+                        if (pool_on) {
+                            save_live("persistent restore");
+                            std::string ferr2;
+                            if (!pool.fence(&ferr2)) std::fprintf(stderr, "strata serve: conversation cache: fence: %s\n", ferr2.c_str());
+                        }
                         if (ds41_restore_persistent(dense, disk->payload, disk->cells.size() / 2, (size_t) nv, disk_replay,
                                                      cancelled, state, error)) {
                             hist.swap(restored_hist);
