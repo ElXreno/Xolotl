@@ -1552,16 +1552,20 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
+            static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
+            static const bool passv_ahead = std::getenv("STRATA_PASSV_AHEAD") && std::atoi(std::getenv("STRATA_PASSV_AHEAD")) != 0;
+            const bool is_tap = !dfly_on && (l == dm_layers[0] || l == dm_layers[1] || l == dm_layers[2]);
             if (passv_fpred && pf_now && l + 1 < stage_end) {
                 pv_pred.resize((size_t) m * 16);
-                if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
+                const bool ok_fp = (passv_ahead && !is_tap)
+                    ? d.finish_predict_attn_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())
+                    : d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data());
+                if (!ok_fp) { ferr = d.last_error(); return false; }
                 pv_pred_ready = true;
             } else {
                 if (!d.finish(l, rdev ? nullptr : crouted_m.data())) { ferr = d.last_error(); return false; }
             }
             lap(0);
-            // STRATA_DFLY2 (one-shot) reads the trunk's caches, not DSpark's main_hidden: no taps
-            static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
             for (int j = 0; j < 3 && !dfly_on; ++j) {
                 if (l != dm_layers[j]) continue;
                 if (!d.read_state(vx, vpre)) { ferr = d.last_error(); return false; }
