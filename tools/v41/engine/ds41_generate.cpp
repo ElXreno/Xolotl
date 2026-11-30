@@ -146,6 +146,9 @@ struct Args {
                                   // (Ds41DenseConfig::ablate_r; local rb26, Orca's abliteration without its weights)
     float ablate_scale = 1.0f;    // --ablate-scale S: x - S r (v.x) / (v.r) (2 with v = r: a reflection, Atomic's edit; local rb32)
     std::string ablate_sites;     // --ablate-sites LIST: embd,engram,attn,shexp,routed (or all) - the writes that take it
+    std::vector<Ds41DenseConfig::LoraSpec> loras;
+    float pending_lora_scale = 1.0f;
+    bool has_pending_lora_scale = false;
     // --serve's conversation pool: --conversation-cache-mib N (default 8192; 0 = the single park of STRATA_SERVE_PARK)
     // of host memory for conversations saved at their turn boundary, at most --conversation-cache-slots of them
     int conv_mib = 8192, conv_slots = 64;
@@ -316,6 +319,16 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--ablate") a.ablate = next();
         else if (k == "--ablate-scale") a.ablate_scale = (float) std::atof(next().c_str());
         else if (k == "--ablate-sites") a.ablate_sites = next();
+        else if (k == "--lora") {
+            const float sc = a.has_pending_lora_scale ? a.pending_lora_scale : 1.0f;
+            a.has_pending_lora_scale = false;
+            a.loras.push_back(Ds41DenseConfig::LoraSpec{ next(), sc });
+        }
+        else if (k == "--lora-scale") {
+            const float sc = (float) std::atof(next().c_str());
+            if (!a.loras.empty()) a.loras.back().scale = sc;
+            else { a.pending_lora_scale = sc; a.has_pending_lora_scale = true; }
+        }
         else if (k == "--conversation-cache-mib") a.conv_mib = std::max(0, std::atoi(next().c_str()));
         else if (k == "--conversation-cache-slots") a.conv_slots = std::max(1, std::atoi(next().c_str()));
         else if (k == "--batch-slots" || k == "--batch") { const std::string v = next(); a.batch_slots = v == "auto" ? 0 : std::max(1, std::atoi(v.c_str())); }
@@ -674,6 +687,17 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "ds41_generate: --ablate-scale / --ablate-sites need --ablate\n");
         return 2;
     }
+    if (a.has_pending_lora_scale) {
+        std::fprintf(stderr, "ds41_generate: --lora-scale needs --lora\n");
+        return 2;
+    }
+    for (const auto & l : a.loras) {
+        if (!std::isfinite(l.scale)) {
+            std::fprintf(stderr, "ds41_generate: --lora-scale must be finite\n");
+            return 2;
+        }
+    }
+    dc.loras = a.loras;
     dc.engram_hot = a.engram_hot;
     dc.act_quant = a.act_quant;
     // --kv-fp4 / STRATA_KV_FP4=1: the compressed KV + indexer keys packed to their exact FP4 grids (Ds41DenseConfig::kv_fp4)
@@ -2260,6 +2284,7 @@ int main(int argc, char ** argv) {
             if (!a.engram_hot.empty()) inputs.push_back(a.engram_hot);
             if (!a.rank.empty()) inputs.push_back(a.rank);
             if (!a.prune.empty()) inputs.push_back(a.prune);
+            for (const auto & l : a.loras) inputs.push_back(l.path);
             if (dsp_path) inputs.push_back(dsp_path);
             std::vector<std::string> environment;
 #ifdef __linux__
