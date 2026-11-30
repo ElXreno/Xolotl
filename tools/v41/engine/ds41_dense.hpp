@@ -71,6 +71,11 @@ struct Ds41DenseConfig {
     enum { kAblEmbd = 1, kAblEngram = 2, kAblAttn = 4, kAblShexp = 8, kAblRouted = 16, kAblAll = 31 };
     float ablate_scale = 1.0f;
     int   ablate_sites = kAblAll;
+    struct LoraSpec {
+        std::string path;
+        float scale = 1.0f;
+    };
+    std::vector<LoraSpec> loras;
 
     /// Batch slots (--batch-slots N): conversation states held at once, each of the full ctx_max - its window rings,
     /// ratio-2 compressor states, compressed KV + indexer keys, snapshot, park and Engram history.  Slot 0 is the one

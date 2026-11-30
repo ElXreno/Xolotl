@@ -625,6 +625,10 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
         return is_routed(n) || n == "token_embd.weight" || n == "per_layer_token_embd.weight" || !in_dense_range(n);
     };
     if (im.cpu) {
+        if (!im.cfg.loras.empty()) {
+            err = "--lora is not supported with --backend cpu";
+            return false;
+        }
         for (size_t s = 0; s < model.size(); ++s) {
             const GgufFile & sh = model.shard(s);
             const auto & ts = sh.tensors();
@@ -671,6 +675,148 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
             return n.substr(0, n.size() - suf.size()) + "ffn_gate_inp_pred.weight";
         };
         size_t rq_n = 0, rq_from = 0, rq_to = 0, pq_n = 0;
+        struct LoraTerm {
+            const GgufFile * gf;
+            const TensorInfo * ta;
+            const TensorInfo * tb;
+            int64_t rank;
+            float scale;
+        };
+        std::vector<std::unique_ptr<GgufFile>> lora_files;
+        std::map<std::string, std::vector<LoraTerm>> lora_map;
+        uint64_t lora_hash = 14695981039346656037ULL;
+        if (!im.cfg.loras.empty()) {
+            auto mix_bytes = [&](const void * data, size_t n) {
+                const uint8_t * p = reinterpret_cast<const uint8_t *>(data);
+                for (size_t i = 0; i < n; ++i) {
+                    lora_hash ^= (uint64_t) p[i];
+                    lora_hash *= 1099511628211ULL;
+                }
+            };
+            std::map<std::string, const TensorInfo *> dense_info;
+            for (size_t s = 0; s < model.size(); ++s)
+                for (const auto & ti : model.shard(s).tensors())
+                    if (!is_routed(ti.name) && ti.name != "token_embd.weight" && ti.name != "per_layer_token_embd.weight")
+                        dense_info[canon(ti)] = &ti;
+            auto ends_with = [](const std::string & s, const char * suf) {
+                const size_t n = std::strlen(suf);
+                return s.size() > n && s.compare(s.size() - n, n, suf) == 0;
+            };
+            static const std::string oa_suf = "attn_output_a.weight";
+            for (const auto & spec : im.cfg.loras) {
+                if (!std::isfinite(spec.scale)) {
+                    err = "lora " + spec.path + ": scale must be finite";
+                    return false;
+                }
+                std::unique_ptr<GgufFile> gf;
+                try {
+                    gf = std::make_unique<GgufFile>(spec.path);
+                } catch (const std::exception & e) {
+                    err = "lora " + spec.path + ": " + e.what();
+                    return false;
+                }
+                std::FILE * hf = std::fopen(spec.path.c_str(), "rb");
+                if (!hf) {
+                    err = "lora " + spec.path + ": cannot open for hashing";
+                    return false;
+                }
+                uint8_t hbuf[65536];
+                for (;;) {
+                    const size_t nr = std::fread(hbuf, 1, sizeof hbuf, hf);
+                    if (nr > 0) mix_bytes(hbuf, nr);
+                    if (nr < sizeof hbuf) break;
+                }
+                const bool herr = std::ferror(hf) != 0;
+                std::fclose(hf);
+                if (herr) {
+                    err = "lora " + spec.path + ": read error while hashing";
+                    return false;
+                }
+                uint32_t scale_bits = 0;
+                std::memcpy(&scale_bits, &spec.scale, sizeof scale_bits);
+                mix_bytes(&scale_bits, sizeof scale_bits);
+                float adapter_alpha = 0.0f;
+                if (const MetaValue * mv = gf->get("adapter.lora.alpha")) {
+                    if (!mv->is_num()) {
+                        err = "lora " + spec.path + ": adapter.lora.alpha is not numeric";
+                        return false;
+                    }
+                    adapter_alpha = (float) mv->num();
+                }
+                const uint64_t payload = gf->file_size() - gf->data_start();
+                std::map<std::string, std::pair<const TensorInfo *, const TensorInfo *>> pairs;
+                for (const auto & lt : gf->tensors()) {
+                    bool is_a = ends_with(lt.name, ".lora_a");
+                    bool is_b = !is_a && ends_with(lt.name, ".lora_b");
+                    if (!is_a && !is_b) {
+                        err = "lora " + spec.path + ": unexpected tensor " + lt.name;
+                        return false;
+                    }
+                    if (lt.shape.size() != 2) {
+                        err = "lora " + spec.path + ": tensor " + lt.name + " must be 2D";
+                        return false;
+                    }
+                    if (lt.type != GGML_TYPE_F32 && lt.type != GGML_TYPE_F16 && lt.type != GGML_TYPE_BF16) {
+                        err = "lora " + spec.path + ": unsupported type " + std::string(lt.type_name()) + " for " + lt.name;
+                        return false;
+                    }
+                    const uint64_t bytes = tensor_payload_bytes(lt);
+                    if (bytes == 0 || lt.offset > payload || bytes > payload - lt.offset) {
+                        err = "lora " + spec.path + ": tensor " + lt.name + " out of bounds";
+                        return false;
+                    }
+                    const std::string raw_base = lt.name.substr(0, lt.name.size() - 7);
+                    const std::string base = lc ? ds41_canonical_name(raw_base) : raw_base;
+                    auto & slot = pairs[base];
+                    if (is_a) slot.first = &lt;
+                    else slot.second = &lt;
+                }
+                if (pairs.empty()) {
+                    err = "lora " + spec.path + ": no lora_a/lora_b pairs";
+                    return false;
+                }
+                for (const auto & kv : pairs) {
+                    const std::string & base = kv.first;
+                    const TensorInfo * ta = kv.second.first;
+                    const TensorInfo * tb = kv.second.second;
+                    if (!ta || !tb) {
+                        err = "lora " + spec.path + ": incomplete pair for " + base;
+                        return false;
+                    }
+                    if (ta->shape[1] == 0 || ta->shape[1] != tb->shape[0]) {
+                        err = "lora " + spec.path + ": rank mismatch for " + base;
+                        return false;
+                    }
+                    const auto dit = dense_info.find(base);
+                    if (dit == dense_info.end()) {
+                        err = "lora " + spec.path + ": unknown or non-dense tensor " + base;
+                        return false;
+                    }
+                    const TensorInfo & target = *dit->second;
+                    int64_t tn0 = 0, tnr = 0;
+                    if (target.shape.size() == 2) {
+                        tn0 = (int64_t) target.shape[0];
+                        tnr = (int64_t) target.shape[1];
+                    } else if (lc && target.shape.size() == 3 && base.size() >= oa_suf.size() &&
+                               base.compare(base.size() - oa_suf.size(), oa_suf.size(), oa_suf) == 0) {
+                        tn0 = (int64_t) target.shape[0];
+                        tnr = (int64_t) (target.shape[1] * target.shape[2]);
+                    } else {
+                        err = "lora " + spec.path + ": target tensor " + base + " is not 2D";
+                        return false;
+                    }
+                    if ((int64_t) ta->shape[0] != tn0 || (int64_t) tb->shape[1] != tnr) {
+                        err = "lora " + spec.path + ": shape mismatch for " + base;
+                        return false;
+                    }
+                    if (!in_dense_range(target.name)) continue;
+                    const int64_t rank = (int64_t) ta->shape[1];
+                    const float eff_scale = spec.scale * (adapter_alpha > 0.0f ? (adapter_alpha / (float) rank) : 1.0f);
+                    lora_map[base].push_back(LoraTerm{ gf.get(), ta, tb, rank, eff_scale });
+                }
+                lora_files.push_back(std::move(gf));
+            }
+        }
         // STRATA_QKV_FUSE=1 (decode, opt-in): a layer's attn_q_a and attn_kv (both multiply xn) as two views of ONE
         // [D, rows_q + rows_kv] tensor (blk.L.attn_qkv_a.weight), so the single-token graph multiplies them as one
         // matrix (build_attn) - the same rows, the same bytes, no extra memory.  Same type and width, no requant.
@@ -689,7 +835,8 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                 if (it == byname.end()) continue;
                 const TensorInfo & c = *it->second;
                 if (a.type != c.type || a.shape.size() != 2 || c.shape.size() != 2 || a.shape[0] != c.shape[0] ||
-                    requant(a) != requant(c) || lc_type(a) >= 0 || lc_type(c) >= 0) continue;
+                    requant(a) != requant(c) || lc_type(a) >= 0 || lc_type(c) >= 0 ||
+                    lora_map.count(n) || lora_map.count(canon(c))) continue;
                 fuse_kv[n] = &c;
             }
         }
@@ -754,22 +901,29 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                 }
             }
         }
-        if (const char * cd = rq_dir.c_str(); !rq_dir.empty() && (rq != GGML_TYPE_COUNT || pq != GGML_TYPE_COUNT)) {
+        if (const char * cd = rq_dir.c_str(); !rq_dir.empty() && (rq != GGML_TYPE_COUNT || pq != GGML_TYPE_COUNT || !lora_map.empty())) {
             size_t want = 0;
             for (size_t s = 0; s < model.size(); ++s)
                 for (const auto & ti : model.shard(s).tensors()) {
                     if (skip(ti.name)) continue;
+                    const std::string cn = canon(ti);
                     if (const std::string pn = pred_name(ti); !pn.empty()) want += ggml_nbytes(w.t[pn]);
-                    if ((int) w.t[canon(ti)]->type != (int) ti.type) want += ggml_nbytes(w.t[canon(ti)]);
+                    if ((int) w.t[cn]->type != (int) ti.type || lora_map.count(cn)) want += ggml_nbytes(w.t[cn]);
                 }
             ds41_sys::FileStat st;
             const std::string mp = model.shard(0).path();
             if (want > 0 && ds41_sys::stat_file(mp.c_str(), &st)) {
-                const size_t sl = mp.find_last_of("/\\");     // the bare file name, never the drive or folders (#145)
-                char key[160];
-                std::snprintf(key, sizeof key, ".%llx.%llx.%s.%s.h%d.dense-rq", (unsigned long long) st.size,
-                              (unsigned long long) st.mtime, rq != GGML_TYPE_COUNT ? ggml_type_name(rq) : "none",
-                              pq != GGML_TYPE_COUNT ? ggml_type_name(pq) : "none", rq_head ? 1 : 0);
+                const size_t sl = mp.find_last_of("/\\");
+                char key[192];
+                if (im.cfg.loras.empty())
+                    std::snprintf(key, sizeof key, ".%llx.%llx.%s.%s.h%d.dense-rq", (unsigned long long) st.size,
+                                  (unsigned long long) st.mtime, rq != GGML_TYPE_COUNT ? ggml_type_name(rq) : "none",
+                                  pq != GGML_TYPE_COUNT ? ggml_type_name(pq) : "none", rq_head ? 1 : 0);
+                else
+                    std::snprintf(key, sizeof key, ".%llx.%llx.%s.%s.h%d.l%016llx.dense-rq", (unsigned long long) st.size,
+                                  (unsigned long long) st.mtime, rq != GGML_TYPE_COUNT ? ggml_type_name(rq) : "none",
+                                  pq != GGML_TYPE_COUNT ? ggml_type_name(pq) : "none", rq_head ? 1 : 0,
+                                  (unsigned long long) lora_hash);
                 rq_path = std::string(cd) + "/" + (sl == std::string::npos ? mp : mp.substr(sl + 1)) + key;
                 ds41_sys::FileStat cs;
                 if (ds41_sys::stat_file(rq_path.c_str(), &cs) && (size_t) cs.size == want) {
@@ -786,8 +940,8 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                 }
             }
         }
-        // rows of the file's tensor `ti` (bytes `src`) converted to t->type and uploaded; returns the bytes uploaded
-        auto convert_upload = [&](ggml_tensor * t, const TensorInfo & ti, const uint8_t * src) -> size_t {
+        auto convert_upload = [&](ggml_tensor * t, const TensorInfo & ti, const uint8_t * src,
+                                  const std::vector<LoraTerm> * terms) -> size_t {
             const int64_t n0 = t->ne[0], nr = ggml_nrows(t);
             const size_t src_row = ggml_row_size((ggml_type) ti.type, n0), dst_row = ggml_row_size(t->type, n0);
             std::vector<uint8_t> dst((size_t) nr * dst_row);
@@ -799,7 +953,31 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                 std::fprintf(stderr, "dense requant cache: short read in %s - converting\n", rq_path.c_str());
                 std::fclose(rq_in);
                 rq_in = nullptr;
-                // (a later tensor of this load is converted too: nothing below reads rq_in again)
+            }
+            struct DecTerm {
+                int64_t rank;
+                float scale;
+                std::vector<float> a;
+                std::vector<float> b;
+            };
+            std::vector<DecTerm> dec;
+            if (terms && !terms->empty()) {
+                auto decode_2d = [](const GgufFile & gf, const TensorInfo & lt, std::vector<float> & out) {
+                    const int64_t elems = (int64_t) (lt.shape[0] * lt.shape[1]);
+                    out.resize((size_t) elems);
+                    const uint8_t * p = gf.tensor_data(lt);
+                    if ((ggml_type) lt.type == GGML_TYPE_F32) std::memcpy(out.data(), p, (size_t) elems * 4);
+                    else ggml_get_type_traits((ggml_type) lt.type)->to_float(p, out.data(), elems);
+                };
+                dec.reserve(terms->size());
+                for (const auto & term : *terms) {
+                    DecTerm d;
+                    d.rank = term.rank;
+                    d.scale = term.scale;
+                    decode_2d(*term.gf, *term.ta, d.a);
+                    decode_2d(*term.gf, *term.tb, d.b);
+                    dec.push_back(std::move(d));
+                }
             }
             const int nth = (int) std::max(1u, std::thread::hardware_concurrency());
             std::vector<std::thread> th;
@@ -809,7 +987,17 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
                     for (int64_t r = k; r < nr; r += nth) {
                         if ((ggml_type) ti.type == GGML_TYPE_F32) std::memcpy(f.data(), src + (size_t) r * src_row, (size_t) n0 * 4);
                         else ggml_get_type_traits((ggml_type) ti.type)->to_float(src + (size_t) r * src_row, f.data(), n0);
-                        ggml_quantize_chunk(t->type, f.data(), dst.data() + (size_t) r * dst_row, 0, 1, n0, nullptr);
+                        for (const auto & d : dec) {
+                            const float * br = d.b.data() + (size_t) r * (size_t) d.rank;
+                            for (int64_t j = 0; j < d.rank; ++j) {
+                                const float s = d.scale * br[j];
+                                if (s == 0.0f) continue;
+                                const float * ar = d.a.data() + (size_t) j * (size_t) n0;
+                                for (int64_t c = 0; c < n0; ++c) f[(size_t) c] += s * ar[c];
+                            }
+                        }
+                        if (t->type == GGML_TYPE_F32) std::memcpy(dst.data() + (size_t) r * dst_row, f.data(), (size_t) n0 * 4);
+                        else ggml_quantize_chunk(t->type, f.data(), dst.data() + (size_t) r * dst_row, 0, 1, n0, nullptr);
                     }
                 });
             for (auto & x : th) x.join();
@@ -824,25 +1012,34 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
         for (size_t s = 0; s < model.size(); ++s)
             for (const auto & ti : model.shard(s).tensors()) {
                 if (skip(ti.name)) continue;
-                ggml_tensor * t = w.t[canon(ti)];
+                const std::string cn = canon(ti);
+                ggml_tensor * t = w.t[cn];
                 const uint8_t * src = model.shard(s).tensor_data(ti);
                 if (const std::string pn = pred_name(ti); !pn.empty()) {
-                    convert_upload(w.t[pn], ti, src);
+                    convert_upload(w.t[pn], ti, src, nullptr);
                     ++pq_n;
                 }
-                if ((int) t->type == (int) ti.type) {
+                const auto lit = lora_map.find(cn);
+                const bool has_lora = lit != lora_map.end();
+                if ((int) t->type == (int) ti.type && !has_lora) {
                     ggml_backend_tensor_set(t, src, 0, ggml_nbytes(t));
                     continue;
                 }
-                rq_to += convert_upload(t, ti, src);
-                ++rq_n;
-                rq_from += (size_t) ggml_nrows(t) * ggml_row_size((ggml_type) ti.type, t->ne[0]);
+                const size_t uploaded = convert_upload(t, ti, src, has_lora ? &lit->second : nullptr);
+                if ((int) t->type != (int) ti.type) {
+                    rq_to += uploaded;
+                    ++rq_n;
+                    rq_from += (size_t) ggml_nrows(t) * ggml_row_size((ggml_type) ti.type, t->ne[0]);
+                }
             }
-        if (rq_n && rq == GGML_TYPE_COUNT)   // requant off: only type conversions (a llama.cpp GGUF's BF16 -> F32 / F16)
+        if (rq_n && rq == GGML_TYPE_COUNT)
             std::fprintf(stderr, "dense convert: %zu matrices to the engine's types, %.2f -> %.2f GB\n", rq_n, rq_from / 1e9,
                          rq_to / 1e9);
         else if (rq_n) std::fprintf(stderr, "dense requant: %zu Q8_0 matrices -> %s, %.2f -> %.2f GB%s\n", rq_n, ggml_type_name(rq),
                                rq_from / 1e9, rq_to / 1e9, rq_in ? " (from the cache)" : rq_out ? " (cache written)" : "");
+        if (!lora_map.empty())
+            std::fprintf(stderr, "lora: %zu matrices merged across %zu adapter(s)%s\n", lora_map.size(), im.cfg.loras.size(),
+                         rq_in ? " (from the cache)" : rq_out ? " (cache written)" : "");
         if (rq_in) std::fclose(rq_in);
         if (rq_out) {
             const bool ok = std::fclose(rq_out) == 0 && std::rename(rq_tmp.c_str(), rq_path.c_str()) == 0;
