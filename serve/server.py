@@ -3631,16 +3631,35 @@ class Vision:
             libraries = package.parent / "pillow.libs"
             if libraries.is_dir():
                 files.update(str(p.resolve()) for p in libraries.iterdir() if p.is_file())
-        for i in (0, 2, 4):
-            path = shutil.which(args[i], path=(env or os.environ).get("PATH")) if i == 0 else args[i]
+        path_items = [(True, args[0])]
+        if len(args) > 1 and not str(args[1]).startswith("-"):
+            path_items.append((False, args[1]))
+        flag_values = {"--mmproj", "--model", "--vision-weights", "--reference-dir"}
+        seen_flags = set()
+        idx = 1
+        while idx < len(args) - 1:
+            if args[idx] in flag_values:
+                seen_flags.add(args[idx])
+                path_items.append((False, args[idx + 1]))
+                idx += 2
+                continue
+            idx += 1
+        if "--mmproj" not in seen_flags or "--model" not in seen_flags:
+            raise ValueError("persistent image identity requires --mmproj and --model")
+        for is_exe, raw in path_items:
+            path = shutil.which(raw, path=(env or os.environ).get("PATH")) if is_exe else raw
             if not path:
                 raise ValueError("persistent image identity requires a resolved reader")
             original = Path(path)
-            files.add(str(original.resolve(strict=True)))
-            # Keep the configured spelling: HF snapshot shards can be symlinks
-            # to opaque blob names, while the loader finds siblings by shard name.
+            resolved = original.resolve(strict=True)
+            if resolved.is_dir():
+                for child in resolved.iterdir():
+                    if child.is_file():
+                        files.add(str(child.resolve(strict=True)))
+            else:
+                files.add(str(resolved))
             split = re.fullmatch(r"(.*-)\d{5}-of-(\d{5})(\.gguf)", original.name)
-            if i != 0 and split:
+            if not is_exe and split:
                 count = int(split[2])
                 if not 1 <= count <= 4096:
                     raise ValueError("persistent image reader split inventory is not bounded")

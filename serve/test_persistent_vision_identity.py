@@ -1,6 +1,7 @@
 """CPU identity and HAVE ordering regressions; no native/GPU inference is claimed."""
 import base64
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -199,6 +200,28 @@ class PersistentVisionIdentity(unittest.TestCase):
         self.assertEqual(env, {})
         with patch.dict(os.environ, {'STRATA_PREFIX_CACHE_VISION_ID': 'stale'}, clear=False):
             self.assertNotIn('STRATA_PREFIX_CACHE_VISION_ID', child_env({}))
+
+    def test_python_script_wrapper_and_extra_weight_flags_resolve(self):
+        script = self.root / 'ds41_vision.py'
+        script.write_text('pass\n', encoding='utf-8')
+        weights = self.root / 'mmproj-BF16.gguf'
+        weights.write_bytes(b'w1')
+        ref_dir = self.root / 'ref'
+        ref_dir.mkdir()
+        ref_py = ref_dir / 'vision.py'
+        ref_py.write_text('x = 1\n', encoding='utf-8')
+        vision = BoundVision(self.root, self.config)
+        args = [sys.executable, str(script), *vision.spawn[0][1:],
+                '--reference-dir', str(ref_dir), '--vision-weights', str(weights)]
+        vision.spawn = (args, None, vision.spawn[2])
+        first = vision.persistence_namespace()
+        self.assertTrue(first)
+        weights.write_bytes(b'w2-changed')
+        second = vision.persistence_namespace()
+        self.assertNotEqual(first, second)
+        ref_py.write_text('x = 2-changed\n', encoding='utf-8')
+        third = vision.persistence_namespace()
+        self.assertNotEqual(second, third)
 
 
 if __name__ == '__main__':
