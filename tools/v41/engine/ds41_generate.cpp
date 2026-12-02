@@ -3409,8 +3409,12 @@ int main(int argc, char ** argv) {
                     const auto cells = ds41_persistent_cells(ids, rid, ids.size());
                     const size_t common = conv_common_prefix(hist.data(), live_id.data(), live_id.size(), hist.size(),
                                                              ids.data(), rid.data(), rid.size(), ids.size());
+                    const int64_t live_offer_part = snap_len > 0 && common < (size_t) snap_len
+                                                        ? conv_partial_resume((int64_t) common, (int64_t) snap_len)
+                                                        : 0;
                     int64_t offered = snap_len > 0 && common >= (size_t) snap_len ? snap_len : 0;
                     if (!hist.empty() && common == hist.size() && common < ids.size()) offered = common;
+                    else if (live_offer_part > offered && (size_t) live_offer_part < ids.size()) offered = live_offer_part;
                     if (pool_on) {
                         const auto match = pool.best_prefix(ids.data(), rid.data(), rid.size(), ids.size());
                         int64_t pool_offer = match.resume();
@@ -3487,9 +3491,13 @@ int main(int argc, char ** argv) {
             if (pool_on) {
                 // what the live state offers (the rules below): its history continued, or its snapshot restored
                 int live = 0;
+                const int live_part = snap_len > 0 && lcp < (size_t) snap_len
+                                          ? (int) conv_partial_resume((int64_t) lcp, (int64_t) snap_len)
+                                          : 0;
                 if (!hist.empty() && lcp == hist.size() && lcp < ids.size()) live = (int) lcp;
                 else if (cont_last) live = (int) lcp - 1;
                 else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len <= ids.size()) live = snap_len;
+                else if (live_part > 0 && (size_t) live_part < ids.size()) live = live_part;
                 ConvMatch m;
                 int64_t pr = 0;
                 bool exact = false;
@@ -3635,6 +3643,27 @@ int main(int argc, char ** argv) {
                 reused = (int) lcp;
                 std::fprintf(stderr, "serve: rewound the snapshot one token (%d -> %zu)\n", snap_len, lcp);
                 snap_len = -1;
+            } else if (!unparked && snap_len > 0 && lcp < (size_t) snap_len &&
+                       conv_partial_resume((int64_t) lcp, (int64_t) snap_len) > 0 &&
+                       (size_t) conv_partial_resume((int64_t) lcp, (int64_t) snap_len) < ids.size()) {
+                const size_t ps = (size_t) conv_partial_resume((int64_t) lcp, (int64_t) snap_len);
+                if (pool_on) {
+                    save_live("partial");
+                    std::string ferr2;
+                    if (!pool.fence(&ferr2)) std::fprintf(stderr, "strata serve: conversation cache: fence: %s\n", ferr2.c_str());
+                }
+                if (dense.restore()) {
+                    const int old_snap = snap_len;
+                    hist.resize(ps);
+                    if (live_id.size() > ps) live_id.resize(ps);
+                    reused = (int) ps;
+                    snap_len = -1;
+                    std::fprintf(stderr, "serve: partial resume of live snapshot (%zu of %d, lcp %zu)\n", ps, old_snap, lcp);
+                } else {
+                    hist.clear();
+                    live_id.clear();
+                    snap_len = -1;
+                }
             } else if (rewind_gap > 0 && !unparked && !hist.empty() && lcp > 0 && lcp < hist.size() &&
                        lcp < ids.size() && hist.size() - lcp <= (size_t) rewind_gap) {
                 // STRATA_SERVE_REWIND_GAP: the live state continues this prompt but overshoots it by a few tokens
@@ -4186,8 +4215,8 @@ int main(int argc, char ** argv) {
                 return v;
             }();
             int pfx = 0;
-            if (prefix_save && pool_on && NS <= 0 && !is_vision && !mix_read && !by_step && bcap == 0 && tail_keep == 0 &&
-                dh == delta && total > reused + 1 && PB > 1) {
+            if (prefix_save && pool_on && NS <= 0 && !is_vision && !mix_read && !by_step && !restore_needs_replay &&
+                tail_keep == 0 && dh == delta && total > reused + 1 && PB > 1) {
                 for (int i = 1; i < total; ++i)
                     if (std::find(prefix_toks.begin(), prefix_toks.end(), ids[(size_t) i]) != prefix_toks.end()) {
                         if (i > reused && i >= prefix_min && i - reused >= 2 && total - i >= 2) pfx = i;
@@ -4198,23 +4227,37 @@ int main(int argc, char ** argv) {
             if (pfx > 0) {
                 std::fprintf(stderr, "serve: prefix save: the read stops at %d of %d (the first user turn) for a pool boundary\n",
                              pfx, total);
+                const int rest = total - pfx;
+                int got1 = 0;
+                if (bcap > 0) {
+                    bcap_n = rest < bcap ? bcap - rest : 0;
+                    bcap_got = 0;
+                }
                 ok = feed(ids.data() + reused, pfx - reused, reused, pp, nullptr);
                 if (ok) {
+                    got1 = bcap_got;
                     const double ts0 = now_ms();
                     std::string perr;
                     int64_t id = 0;
                     if (dense.snapshot(pfx))
                         id = pool.save(dense, ids.data(), rid.data(), std::min<size_t>(rid.size(), (size_t) pfx), pfx, nullptr, 0, perr);
                     else perr = "snapshot failed";
-                    note_pool_identity(id, reused == 0 || live_prefix_identity == request_prefix_identity
-                                               ? request_prefix_identity : std::string());
-                    std::string ferr3;   // the rest of the read writes the spare compressor row the save copies
+                    const std::string pfx_id = reused == 0 || live_prefix_identity == request_prefix_identity
+                                                   ? request_prefix_identity : std::string();
+                    note_pool_identity(id, pfx_id);
+                    std::string ferr3;
                     if (!pool.fence(&ferr3)) std::fprintf(stderr, "strata serve: conversation cache: fence: %s\n", ferr3.c_str());
                     std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (prefix%s%s)\n",
                                  id ? "parked" : "skipped", pfx, now_ms() - ts0, pool.size(), pool.bytes(), pool.evictions(),
                                  id ? "" : ": ", id ? "" : perr.c_str());
+                    if (id && !pfx_id.empty()) persistent_save(pfx_id, ids, rid, pfx, last_logits, {}, 0, my_slot);
                     dense.reset_span_width();
-                    ok = feed(ids.data() + pfx, total - pfx, pfx, [&](int d) { pp(pfx - reused + d); }, nullptr);
+                    if (bcap > 0) {
+                        bcap_n = bcap;
+                        bcap_got = 0;
+                    }
+                    ok = feed(ids.data() + pfx, rest, pfx, [&](int d) { pp(pfx - reused + d); }, nullptr);
+                    if (ok && got1 > 0 && bcap_got == rest) bcap_got += got1;
                 }
             } else
                 ok = total == reused || dh == 0 || (mix_read ? feed_mixed() : by_step ? feed_steps() : feed(ids.data() + reused, dh, reused, pp, nullptr));
