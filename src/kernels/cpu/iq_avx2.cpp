@@ -120,6 +120,20 @@ static constexpr EvenSigns even_signs{};
 static_assert(even_signs.v[0] == 0x0101010101010101ull && even_signs.v[1] == 0xFF010101010101FFull,
               "keven_signs_q2xs: byte k = 0xFF when bit k of ksigns_iq2xs[i] is set");
 
+struct E8m0HalfTable {
+    float v[256];
+    constexpr E8m0HalfTable() : v{} {
+        float f = 0x1p-128f;
+        for (int i = 0; i < 256; ++i) {
+            v[i] = f;
+            if (i < 255) f *= 2.0f;
+        }
+    }
+};
+static constexpr E8m0HalfTable kE8m0Half{};
+static_assert(kE8m0Half.v[0] == 0x1p-128f && kE8m0Half.v[128] == 1.0f && kE8m0Half.v[255] == 0x1p+127f,
+              "kE8m0Half must match ggml_e8m0_to_fp32_half");
+
 // IQ3_S / IQ2_S grid indices: the high index bits of a 32-value half (one qh byte) spread one index per byte,
 // so a single punpcklbw puts them next to the low index bytes and every grid lookup is a 16-bit load plus the
 // table load - instead of a shift, a mask and an or per index.  IQ3_S: byte k = bit k (the 9th bit of index k).
@@ -456,37 +470,71 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
 }
 
 void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
-                             const void* act, float* ff, int r0, int r1) {
+                             const void* act, float* ff, int r0, int r1, float lim) {
     const auto* y = (const block_q8_K*) act;
 #if STRATA_AVXVNNI
     if (vnni_on()) {
-        if (type == 16) vnni::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == 17) vnni::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        if (type == 16) vnni::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+        else if (type == 17) vnni::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
         else if (type == 18) {
-            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
+            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+            else vnni::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
         } else if (type == 21) {
-            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<121>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<21>(blob, gu_row, up_off, n, y, ff, r0, r1);
+            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<121>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+            else vnni::gu_ggml_one<21>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
         } else if (type == 22) {
-            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<122>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<22>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        }
+            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<122>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+            else vnni::gu_ggml_one<22>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+        } else if (type == 23) vnni::gu_ggml_one<23>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
         return;
     }
 #endif
-    if (type == 16) plain::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == 17) plain::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    if (type == 16) plain::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+    else if (type == 17) plain::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
     else if (type == 18) {
-        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+        else plain::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
     } else if (type == 21) {
-        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<121>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<21>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<121>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+        else plain::gu_ggml_one<21>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
     } else if (type == 22) {
-        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<122>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<22>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<122>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+        else plain::gu_ggml_one<22>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+    } else if (type == 23) plain::gu_ggml_one<23>(blob, gu_row, up_off, n, y, ff, r0, r1, lim);
+}
+
+void iq256_rows_exact_one(int type, const uint8_t* w, size_t row_bytes, int n,
+                          const void* act, float* out, int r0, int r1) {
+    const auto* y = (const block_q8_K*) act;
+#if STRATA_AVXVNNI
+    if (vnni_on()) {
+        if (type == 16) vnni::dot_ggml_one<16>(w, row_bytes, n, y, out, r0, r1);
+        else if (type == 17) vnni::dot_ggml_one<17>(w, row_bytes, n, y, out, r0, r1);
+        else if (type == 18) {
+            if (iq256_variant() & kIq256Gather) vnni::dot_ggml_one<118>(w, row_bytes, n, y, out, r0, r1);
+            else vnni::dot_ggml_one<18>(w, row_bytes, n, y, out, r0, r1);
+        } else if (type == 21) {
+            if (iq256_variant() & kIq256Gather) vnni::dot_ggml_one<121>(w, row_bytes, n, y, out, r0, r1);
+            else vnni::dot_ggml_one<21>(w, row_bytes, n, y, out, r0, r1);
+        } else if (type == 22) {
+            if (iq256_variant() & kIq256Gather) vnni::dot_ggml_one<122>(w, row_bytes, n, y, out, r0, r1);
+            else vnni::dot_ggml_one<22>(w, row_bytes, n, y, out, r0, r1);
+        } else if (type == 23) vnni::dot_ggml_one<23>(w, row_bytes, n, y, out, r0, r1);
+        return;
     }
+#endif
+    if (type == 16) plain::dot_ggml_one<16>(w, row_bytes, n, y, out, r0, r1);
+    else if (type == 17) plain::dot_ggml_one<17>(w, row_bytes, n, y, out, r0, r1);
+    else if (type == 18) {
+        if (iq256_variant() & kIq256Gather) plain::dot_ggml_one<118>(w, row_bytes, n, y, out, r0, r1);
+        else plain::dot_ggml_one<18>(w, row_bytes, n, y, out, r0, r1);
+    } else if (type == 21) {
+        if (iq256_variant() & kIq256Gather) plain::dot_ggml_one<121>(w, row_bytes, n, y, out, r0, r1);
+        else plain::dot_ggml_one<21>(w, row_bytes, n, y, out, r0, r1);
+    } else if (type == 22) {
+        if (iq256_variant() & kIq256Gather) plain::dot_ggml_one<122>(w, row_bytes, n, y, out, r0, r1);
+        else plain::dot_ggml_one<22>(w, row_bytes, n, y, out, r0, r1);
+    } else if (type == 23) plain::dot_ggml_one<23>(w, row_bytes, n, y, out, r0, r1);
 }
 
 int iq256_variant() noexcept {
@@ -536,7 +584,7 @@ void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     iq256_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29; }
+bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29; }
 
 void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
@@ -570,6 +618,25 @@ void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
                         int r0, int r1) {
     iq4nl256_down_rows_v(vnni_on() ? kIq256Vnni : 0, w, row_bytes, n, hq, nt, out, r0, r1);
+}
+
+void mxfp4_256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                           float* const* out, int r0, int r1, float scale) {
+    const block_q8_0* y[8];
+    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) hq[t];
+#if STRATA_AVXVNNI
+    if (variant & kIq256Vnni) {
+        vnni::mxfp4_nt(w, row_bytes, n, y, nt, out, r0, r1, scale);
+        return;
+    }
+#endif
+    (void) variant;
+    plain::mxfp4_nt(w, row_bytes, n, y, nt, out, r0, r1, scale);
+}
+
+void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                         int r0, int r1, float scale) {
+    mxfp4_256_down_rows_v(vnni_on() ? kIq256Vnni : 0, w, row_bytes, n, hq, nt, out, r0, r1, scale);
 }
 
 
