@@ -209,6 +209,7 @@ public:
     /// Selection-only routing bias for layer il (n_expert floats): added to the top-k score, not to the mixing weights.
     /// Soft pruning (-penalty on cold experts) / cache-aware routing (+bonus on VRAM-resident ones).  Default 0.
     void set_route_bias(int il, const float * bias);
+    void set_route_biases(int l0, int l1, const float * biases);
     /// Smart router ranks (built when STRATA_RB_SMART=1 or STRATA_RB_PROTECT / STRATA_RB_POOL is set): the exact
     /// top-`protect` experts are always kept, and the bias only moves selections inside the exact top-`pool` (colibri's
     /// CACHE_ROUTE window).  0 = off; both 0 = the flat bias.  False when this engine has no smart router.
