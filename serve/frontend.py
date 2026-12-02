@@ -958,6 +958,39 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
+def _join_anthropic_blocks(blocks: list[tuple[str, str]]) -> str:
+    out: list[str] = []
+    prev_raw = ""
+    for raw, marked in blocks:
+        if not marked:
+            continue
+        if out:
+            if prev_raw.endswith("\n\n") or raw.startswith("\n\n"):
+                sep = ""
+            elif prev_raw.endswith("\n") or raw.startswith("\n"):
+                sep = "\n"
+            else:
+                sep = "\n\n"
+            out.append(sep)
+        out.append(marked)
+        prev_raw = raw
+    return "".join(out)
+
+
+def _join_anthropic_parts(content, cache_marker=None) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    blocks = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in TEXT_PARTS:
+            raw = part.get("text", "")
+            marked = _with_mark(raw, cache_marker) if _cache_marked(part) else raw
+            blocks.append((raw, marked))
+    return _join_anthropic_blocks(blocks)
+
+
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
@@ -970,7 +1003,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     system = req.get("system")
     if system:
         messages.append({"role": "system",
-                         "content": pin_billing_stamp(_text_of(_check_parts(system, "system", TEXT_PARTS), cache_marker))})
+                         "content": pin_billing_stamp(_join_anthropic_parts(_check_parts(system, "system", TEXT_PARTS), cache_marker))})
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
         if isinstance(content, str):
@@ -984,38 +1017,47 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         for j, block in enumerate(content or []):
             kind = block.get("type")
             if kind == "text":
-                text.append(_with_mark(block.get("text", ""), cache_marker) if _cache_marked(block) else block.get("text", ""))
+                raw = block.get("text", "")
+                text.append((raw, _with_mark(raw, cache_marker) if _cache_marked(block) else raw))
                 parts.append(block)
             elif kind in IMAGE_PARTS:
                 parts.append(block)
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind in ("tool_use", "server_tool_use"):
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))},
+                              "_call_id": block.get("id")})
             elif kind == "web_search_tool_result":
                 if text or calls or reasoning:
-                    out = {"role": m["role"], "content": "".join(text)}
+                    out = {"role": m["role"], "content": _join_anthropic_blocks(text)}
                     if reasoning:
                         out["reasoning_content"] = "".join(reasoning)
                     if calls:
                         out["tool_calls"] = calls
                     messages.append(out)
                     text, reasoning, calls, parts = [], [], [], []
-                messages.append({"role": "tool", "content": websearch.from_block(block.get("content"))})
+                messages.append({"role": "tool", "content": websearch.from_block(block.get("content")),
+                                 "_call_id": block.get("tool_use_id")})
             elif kind == "tool_result":
-                # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
-                # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
+                checked = _check_parts(
                     _tool_references(block.get("content"), deferred),
-                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS), cache_marker)})
+                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)
+                result_content = (_parts_of(checked, cache_marker) if _has_image(checked)
+                                  else _join_anthropic_parts(checked, cache_marker))
+                if block.get("is_error"):
+                    if isinstance(result_content, str):
+                        result_content = "[Tool Error]\n" + result_content if result_content else "[Tool Error]"
+                    elif isinstance(result_content, list):
+                        result_content = [{"type": "text", "text": "[Tool Error]\n"}] + result_content
+                messages.append({"role": "tool", "content": result_content, "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
-            # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts, cache_marker) if _has_image(parts) else "".join(text)}
+            out = {"role": m["role"], "content": _parts_of(parts, cache_marker) if _has_image(parts) else _join_anthropic_blocks(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
+    _order_chat_tool_results(messages)
     tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
@@ -1846,6 +1888,12 @@ class OutputParser:
         self.pending = []
         return out
 
+    def _schema_for(self, name: str, raw_name: str | None = None, consume: bool = False):
+        return self.schemas.get(name)
+
+    def _drop_call_schema(self) -> None:
+        return None
+
     def _reset_scan(self):
         self._call_end_checked = 0   # closing-tag search progress for the current wrapped call
         self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
@@ -1892,7 +1940,8 @@ class OutputParser:
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
                 self.scall = ToolCall(name=name, arguments={})
-                self.sdeclared = {k: _declared(v) for k, v in _tool_properties(self.schemas.get(name)).items()}
+                self.sdeclared = {k: _declared(v) for k, v in _tool_properties(
+                    self._schema_for(name, raw_name.strip(), consume=False)).items()}
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -2014,13 +2063,13 @@ class OutputParser:
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
-                        name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
-                        name = self.aliases.get(name, name)
+                        raw_name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
+                        name = self.aliases.get(raw_name, raw_name)
                         if self._callable(name):
-                            call = parse_tool_call(body[:end], self.schemas.get(name), self.notes)
+                            call = parse_tool_call(body[:end], self._schema_for(name, raw_name, consume=True), self.notes)
                             call.name = name
                     except ValueError:
-                        pass
+                        self._drop_call_schema()
                     raw = self.buf[:len(CALL_START) + end + drop]
                     if call is not None or self.pending:
                         self.pending.append([raw, call])    # settled by what follows it (see __init__)
@@ -2029,11 +2078,13 @@ class OutputParser:
                     self.buf = body[end + drop:]
                     self.state = "reasoning"
                 elif think >= 0:                     # the thinking ended inside it: it never was a call
+                    self._drop_call_schema()
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:len(CALL_START) + think])))
                     self.buf = body[think:]
                     self.state = "reasoning"
                 elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                    self._drop_call_schema()
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
@@ -2312,16 +2363,16 @@ class OutputParser:
             # is as whole as one in the answer: it waits for the turn's end like the others
             body = self.buf[len(CALL_START):]
             f = function_end(body)
-            name = body.lstrip()[len(FUNC_START):].split(">", 1)[0].strip() if f >= 0 else ""
-            name = self.aliases.get(name, name)
+            raw_name = body.lstrip()[len(FUNC_START):].split(">", 1)[0].strip() if f >= 0 else ""
+            name = self.aliases.get(raw_name, raw_name)
             if f >= 0 and not body[f:].strip() and self._callable(name):
                 try:
-                    call = parse_tool_call(body[:f], self.schemas.get(name), self.notes)
+                    call = parse_tool_call(body[:f], self._schema_for(name, raw_name, consume=True), self.notes)
                     call.name = name
                     self.pending.append([self.buf, call])
                     self.buf, self.state = "", "reasoning"
                 except ValueError:
-                    pass
+                    self._drop_call_schema()
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
         if self.state == "call" and self.bare and function_end(self.buf) >= 0:
@@ -2339,12 +2390,13 @@ class OutputParser:
                 out += self._close_scan()
                 call = self.scall
                 try:            # the final event carries the call's arguments, as the one _finish_call sends does
-                    call = parse_tool_call(self.buf, self.schemas.get(call.name), self.notes)
+                    call = parse_tool_call(self.buf, self._schema_for(call.name, consume=True), self.notes)
                     call.name, call.id = self.scall.name, self.scall.id
                 except ValueError:
-                    pass
+                    self._drop_call_schema()
                 out.append(Event("tool_call", call=call))
             elif self.ss == "function_done":
+                self._drop_call_schema()
                 out.append(Event("content", self._track(CALL_START + self.buf)))
             self.buf = ""
             self._reset_scan()
@@ -2363,15 +2415,16 @@ class OutputParser:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
         parse is the text it is instead of an error that ends the request."""
         raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
-        name = raw_name.strip()
-        name = self.aliases.get(name, name)
+        stripped_name = raw_name.strip()
+        name = self.aliases.get(stripped_name, stripped_name)
         bare, self.bare = self.bare, False
         try:
-            if raw_name != raw_name.strip() and name not in self.schemas:
+            if raw_name != stripped_name and name not in self.schemas:
                 raise ValueError("whitespace tool name is not declared")
-            call = parse_tool_call(body, self.schemas.get(name), self.notes)
+            call = parse_tool_call(body, self._schema_for(name, stripped_name, consume=True), self.notes)
             call.name = name
         except ValueError:
+            self._drop_call_schema()
             if not self.recover:
                 raise
             self._reset_scan()
