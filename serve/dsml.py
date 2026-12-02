@@ -20,6 +20,7 @@ split behave for DeepSeek as they do for the other families, and there is one pl
 """
 from __future__ import annotations
 
+import collections
 import re
 from pathlib import Path
 
@@ -99,11 +100,12 @@ class DsmlTranslator:
     on_param(tool, name, is_string) is called when a parameter tag is read, before its text is returned, so the parser
     behind it can treat a string="true" value as the string it is."""
 
-    def __init__(self, on_param=None, known=None):
+    def __init__(self, on_param=None, known=None, on_invoke=None):
         self.buf = ""
         self.state = "text"        # text | calls (inside the block) | invoke | param (inside a value)
         self.tool = None
         self.on_param = on_param
+        self.on_invoke = on_invoke
         self.known = known         # tool name -> declared?  A call opened without the DSML token needs a declared tool
         self.opened: set[str] = set()    # tools a call was opened for with the token, in a calls block or alone on a line: calls, declared or not
         self.line = ""             # the text of the current line, and whether it is inside a code fence
@@ -215,6 +217,8 @@ class DsmlTranslator:
                 out("</function>\n</tool_call>\n")
             self.buf = s[gt + 1:]
             self.state, self.tool = "invoke", name
+            if self.on_invoke is not None:
+                self.on_invoke(name)
             out(f"<tool_call>\n<function={name}>\n")
             return True
         m = _PARAM.fullmatch(head)
@@ -233,7 +237,10 @@ class DsmlOutputParser(OutputParser):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.dsml = DsmlTranslator(self._on_param, known=lambda name: name in self.schemas)
+        self._dsml_calls: collections.deque[tuple[str, dict[str, bool]]] = collections.deque()
+        self._dsml_cur: tuple[str, dict[str, bool]] | None = None
+        self._dsml_streaming: tuple[str, dict[str, bool]] | None = None
+        self.dsml = DsmlTranslator(self._on_param, known=lambda name: name in self.schemas, on_invoke=self._on_invoke)
         # The 2-bit sets often write the whole answer after <think> and stop (EOS) without </think>: everything would be reasoning and
         # the reply empty (P2003 install test, 4 of 4 prompts).  The reasoning text is kept here; finish() hands it over as the answer
         # when the turn ended on a stop with no answer and no call.
@@ -273,21 +280,66 @@ class DsmlOutputParser(OutputParser):
             p = self.buf.find(FUNC_START, p + 1)
         return -1, False
 
+    def _on_invoke(self, tool: str) -> None:
+        entry: tuple[str, dict[str, bool]] = (tool, {})
+        self._dsml_calls.append(entry)
+        self._dsml_cur = entry
+
+    def _overlay_schema(self, name: str, overrides: dict[str, bool]):
+        spec = self.schemas.get(name)
+        if not overrides or not any(overrides.values()):
+            return spec
+        params = dict((spec or {}).get("parameters") or {})
+        props = dict(_tool_properties(spec))
+        changed = False
+        for pname, is_string in overrides.items():
+            if is_string and _declared(props.get(pname)) != "string":
+                props[pname] = {**(props.get(pname) or {}), "type": "string"}
+                changed = True
+        if not changed:
+            return spec
+        params["properties"] = props
+        return {**(spec or {"name": name}), "parameters": params}
+
+    def _schema_for(self, name: str, raw_name: str | None = None, consume: bool = False):
+        candidates = {name} if not raw_name or raw_name == name else {name, raw_name}
+        match = None
+        for idx, entry in enumerate(self._dsml_calls):
+            if entry[0] in candidates or self.aliases.get(entry[0], entry[0]) in candidates:
+                match = (idx, entry)
+                break
+        if match is None:
+            return self.schemas.get(name)
+        idx, entry = match
+        if consume:
+            for _ in range(idx + 1):
+                popped = self._dsml_calls.popleft()
+                if popped is self._dsml_streaming:
+                    self._dsml_streaming = None
+        else:
+            self._dsml_streaming = entry
+        return self._overlay_schema(name, entry[1])
+
+    def _drop_call_schema(self) -> None:
+        if self._dsml_calls:
+            popped = self._dsml_calls.popleft()
+            if popped is self._dsml_streaming:
+                self._dsml_streaming = None
+
     def _on_param(self, tool, name, is_string) -> None:
-        """string="true": the value is a string whatever it looks like ("123", "true"), as the template wrote it."""
-        if not is_string:
-            return
-        spec = self.schemas.get(tool)
-        if spec is None:
-            return
-        params = dict(spec.get("parameters") or {})
-        props = dict(_tool_properties(spec))          # a union's variants too (#208)
-        if _declared(props.get(name)) != "string":
-            props[name] = {**(props.get(name) or {}), "type": "string"}
-            params["properties"] = props
-            self.schemas[tool] = {**spec, "parameters": params}
-        if self.scall is not None and self.scall.name == tool:
-            self.sdeclared[name] = "string"
+        if self._dsml_cur is None or self._dsml_cur[0] != tool:
+            self._on_invoke(tool)
+        self._dsml_cur[1][name] = is_string
+        if self.scall is not None and self._dsml_streaming is self._dsml_cur:
+            if is_string:
+                self.sdeclared[name] = "string"
+            else:
+                base_props = _tool_properties(self.schemas.get(self.scall.name))
+                base_type = _declared(base_props.get(name))
+                if base_type is None:
+                    self.sdeclared.pop(name, None)
+                else:
+                    self.sdeclared[name] = base_type
 
     def feed(self, delta: str):
         return self._watch(super().feed(self.dsml.feed(delta)))

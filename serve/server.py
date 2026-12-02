@@ -63,7 +63,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (CACHE_MARK_KEY, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,
+from serve.frontend import (CACHE_MARK, CACHE_MARK_KEY, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,
                             anthropic_tools,  # noqa: E402
                             forced_call, image_ids_of, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
@@ -4983,7 +4983,7 @@ class Service:
         self.speech_cfg: dict | None = None              # local: the engine speaks itself (LFM3-Omni, "speech" block)
         self.asr_native: dict | None = None              # local: the model transcribes itself ("asr_native" block)
         self.port = 0
-        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        self.literals = literal_tags(getattr(tokenizer, "special_tokens", None) or getattr(tokenizer, "control_tokens", ()))
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
@@ -6401,8 +6401,16 @@ class Service:
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                            self._vision_up()         # an elastic encoder is not running until a picture needs it
-                            self.vision.encode(src)
+                            if hasattr(self.vision, "encode_keyed"):
+                                self._pictures([src], [item.get("uuid")], cancel=cancel)
+                            else:
+                                self._vision_up()
+                                try:
+                                    self.vision.encode(src)
+                                finally:
+                                    turn_done = getattr(self.vision, "turn_done", None)
+                                    if turn_done is not None:
+                                        turn_done()
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -6490,28 +6498,30 @@ class Service:
                 held = [None] * len(keys)
         width = int(getattr(eng, "info", {}).get("n_embd") or 0)
         encoded, refs, started = [], [], False
-        for key, data, h, uid in zip(keys, datas, held, image_ids):
-            if h is not None and width > 0:
-                n, nx, ny = h
-                encoded.append((None, n))
-                refs.append((key, struct.pack("<5i", SVR1, n, nx, ny, width)))
-                continue
-            hit = self.vision.lookup(key)
-            if hit is None and data is not None:
-                data = Vision.normalize(data)            # idempotent for an already normalized picture
-            if hit is None:
-                if data is None:                         # held by its uuid no longer (the encoder's cache dropped it)
-                    raise ImageCacheMiss(f"Cache miss for image at index {len(encoded)} but data is not provided.")
-                if not started:
-                    self._vision_up()
-                    started = True
-                hit = self.vision.encode_keyed(key, data, keep=[p for p, _ in encoded if p is not None])
-            encoded.append(hit)
-            refs.append(None)
-        if started:   # #146: the turn encoded: its lend/encoder lifecycle ends before the prompt reaches the engine
-            turn_done = getattr(self.vision, "turn_done", None)
-            if turn_done is not None:
-                turn_done()
+        try:
+            for key, data, h, uid in zip(keys, datas, held, image_ids):
+                if h is not None and width > 0:
+                    n, nx, ny = h
+                    encoded.append((None, n))
+                    refs.append((key, struct.pack("<5i", SVR1, n, nx, ny, width)))
+                    continue
+                hit = self.vision.lookup(key)
+                if hit is None and data is not None:
+                    data = Vision.normalize(data)            # idempotent for an already normalized picture
+                if hit is None:
+                    if data is None:                         # held by its uuid no longer (the encoder's cache dropped it)
+                        raise ImageCacheMiss(f"Cache miss for image at index {len(encoded)} but data is not provided.")
+                    if not started:
+                        self._vision_up()
+                        started = True
+                    hit = self.vision.encode_keyed(key, data, keep=[p for p, _ in encoded if p is not None])
+                encoded.append(hit)
+                refs.append(None)
+        finally:
+            if started:   # #146: the turn encoded: its lend/encoder lifecycle ends before the prompt reaches the engine
+                turn_done = getattr(self.vision, "turn_done", None)
+                if turn_done is not None:
+                    turn_done()
         return encoded, refs
 
     def expand_image_tokens(self, ids, encoded, ends=None):
@@ -6885,13 +6895,19 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
-    @staticmethod
-    def _answer_key(content, calls=()) -> str:
+    _CACHE_MARK_RE = re.compile(re.escape(CACHE_MARK) + r"[0-9a-f]{32}")
+
+    @classmethod
+    def _strip_cache_marks(cls, text: str) -> str:
+        return cls._CACHE_MARK_RE.sub("", text) if CACHE_MARK in text else text
+
+    @classmethod
+    def _answer_key(cls, content, calls=()) -> str:
         """An assistant turn's answer text and its tool calls (name and arguments), as the reply wrote them or as a
         client sends them back; a tool-call turn often has no text."""
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-        text = content.strip() if isinstance(content, str) else ""
+        text = cls._strip_cache_marks(content).strip() if isinstance(content, str) else ""
         norm = []
         for c in calls or ():
             if hasattr(c, "name") and hasattr(c, "arguments"):   # the reply's own ToolCall
@@ -6958,8 +6974,8 @@ class Service:
                 print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
                       f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}", flush=True)
 
-    @staticmethod
-    def _reasoning_for(written, before, claimed=None):
+    @classmethod
+    def _reasoning_for(cls, written, before, claimed=None):
         """The thinking of the reply that wrote this turn: among the replies with this answer, the one whose prompt
         ended with the message this turn follows.  No such reply, none: another turn's thinking would change this
         turn's text from one request to the next, and every request would leave the conversation cache there.
@@ -6975,7 +6991,7 @@ class Service:
         text = before.get("content")
         if isinstance(text, list):
             text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
-        tail = text.strip()[-48:] if isinstance(text, str) else ""
+        tail = cls._strip_cache_marks(text).strip()[-48:] if isinstance(text, str) else ""
         if not tail:
             return None
         for n, (ctx, r) in enumerate(written):   # only the template's turn markers may follow it
@@ -7430,6 +7446,7 @@ class Service:
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and not parser.pending
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
