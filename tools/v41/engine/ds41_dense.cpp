@@ -276,6 +276,8 @@ struct Ds41Dense::Impl {
         ggml_tensor * raw_all = nullptr, * comp_all = nullptr, * idxk_all = nullptr, * st_kv_all = nullptr, * st_sc_all = nullptr;
         ggml_tensor * rbias = nullptr;    // F32 [NE]        selection-only routing bias (set_route_bias), 0 = model routing
     };
+    ggml_tensor * rbias_all = nullptr;
+    std::vector<float> rbias_host;
     int snap_pos = -1;
     struct ParkedRows { ggml_tensor * t; size_t off; std::vector<uint8_t> b; };
     std::vector<ParkedRows> parked;     // park(): host copies of the snapshot rings + the cache rows an unrelated request overwrites
@@ -2884,13 +2886,14 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     im.slots.assign((size_t) NS, Impl::Slot());
     im.cur_slot = 0;
     for (int sl = 1; sl < NS; ++sl) im.slots[(size_t) sl].ly.resize((size_t) im.nl);
+    if (!cfg.head_only) im.rbias_all = T(GGML_TYPE_F32, { im.NE, im.nl });
     for (int64_t l = 0; l < im.nl; ++l) {
         auto & L = im.ly[(size_t) l];
         if (cfg.head_only || !im.active_layer(l)) continue;   // another stage's layer: no state here
+        L.rbias = ggml_view_1d(im.sctx, im.rbias_all, im.NE, (size_t) l * (size_t) im.NE * 4);
         if (!im.slab) {
             L.raw = T(kvt, { im.DH, im.RAW });
             L.raw_snap = T(kvt, { im.DH, im.RAW });
-            L.rbias = T(GGML_TYPE_F32, { im.NE });   // zeroed with the buffer
             if (L.kv_src) {
                 L.comp = T(comp_t, { im.DH, im.cmax[L.ratio] + 1 });
                 L.idxk = T(idxk_t, { im.ID, im.cmax[L.ratio] + 1 });
@@ -2903,7 +2906,6 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
             }
             continue;
         }
-        L.rbias = T(GGML_TYPE_F32, { im.NE });
         const int64_t CR = im.cmax[L.ratio] + 1;
         L.raw_all = T(kvt, { im.DH, im.RAW * NS });
         if (L.kv_src) {
@@ -2948,6 +2950,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         im.sbuf = ggml_backend_alloc_ctx_tensors(im.sctx, im.backend);
         if (!im.sbuf) { err = "cannot allocate the decode state (" + std::to_string(NS) + " slots)"; return false; }
         ggml_backend_buffer_clear(im.sbuf, 0);
+        im.rbias_host.assign((size_t) (im.nl * im.NE), 0.0f);
     }
     // the ratio-2 state scores start at -1e30 (an unwritten state gets softmax weight 0); sel = 0 (a valid row)
     for (auto & L : im.ly)
@@ -3074,7 +3077,32 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
 void Ds41Dense::set_route_bias(int il, const float * bias) {
     Impl & im = *p_;
     if (il < 0 || il >= (int) im.ly.size() || !im.ly[(size_t) il].rbias) return;
-    ggml_backend_tensor_set(im.ly[(size_t) il].rbias, bias, 0, (size_t) im.NE * 4);
+    const size_t nb = (size_t) im.NE * 4;
+    float * dst = im.rbias_host.data() + (size_t) il * (size_t) im.NE;
+    if (std::memcmp(dst, bias, nb) == 0) return;
+    std::memcpy(dst, bias, nb);
+    ggml_backend_tensor_set_async(im.backend, im.ly[(size_t) il].rbias, dst, 0, nb);
+}
+
+void Ds41Dense::set_route_biases(int l0, int l1, const float * biases) {
+    Impl & im = *p_;
+    if (!im.rbias_all || l0 < 0 || l1 > (int) im.ly.size() || l0 >= l1) return;
+    const size_t ne = (size_t) im.NE;
+    const size_t nb = ne * 4;
+    int dirty_lo = -1, dirty_hi = -1;
+    for (int l = l0; l < l1; ++l) {
+        if (!im.ly[(size_t) l].rbias) continue;
+        const float * src = biases + (size_t) (l - l0) * ne;
+        float * dst = im.rbias_host.data() + (size_t) l * ne;
+        if (std::memcmp(dst, src, nb) == 0) continue;
+        std::memcpy(dst, src, nb);
+        if (dirty_lo < 0) dirty_lo = l;
+        dirty_hi = l;
+    }
+    if (dirty_lo < 0) return;
+    const size_t off = (size_t) dirty_lo * nb;
+    const size_t span = (size_t) (dirty_hi - dirty_lo + 1) * nb;
+    ggml_backend_tensor_set_async(im.backend, im.rbias_all, im.rbias_host.data() + (size_t) dirty_lo * ne, off, span);
 }
 
 bool Ds41Dense::set_route_select(int protect, int pool) {
@@ -3449,7 +3477,7 @@ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
     im.pos0 = pos0;
     im.n = n;
     im.rows_mode = false;
-    if (!im.upload_inputs(tids, n, pos0, n == 1)) return false;
+    if (!im.upload_inputs(tids, n, pos0, n <= 16)) return false;
     span_pass_caps(im, pos0, n, im.pass_cap);
     // embeddings -> state
     ggml_context * gc = nullptr;

@@ -944,22 +944,37 @@ int main(int argc, char ** argv) {
     // applies, unless --bias-prompt measures them (the prompt's file tier is prefetched; a penalty there buys nothing)
     bool bias_now = a.bias_prompt > 0 || !defer_vram;
     bool bias_set = false;   // a nonzero bias is in the dense half now (--serve turns it off again for the next prompt)
+    std::vector<float> rb_all;
     auto apply_bias = [&]() {
         const bool want = n_pruned > 0 || (bias_now && (a.route_bias != 0.0f || a.route_bias_file != 0.0f || a.route_bias_remote != 0.0f));
         if (!want && !bias_set) return;
         bias_set = want;
-        std::vector<float> rb((size_t) TG.n_experts);
+        const size_t ne = (size_t) TG.n_experts;
+        rb_all.resize((size_t) TG.n_layers * ne);
+        const bool do_vram = bias_now && a.route_bias != 0.0f && !mc.cpu_only;
+        const bool do_remote = bias_now && a.route_bias_remote != 0.0f;
+        const bool do_file = bias_now && a.route_bias_file != 0.0f;
+        const bool has_pruned = !pruned.empty();
+        const float prune_val = a.prune_penalty > 0 ? -a.prune_penalty : -1e30f;
         for (int64_t l = 0; l < TG.n_layers; ++l) {
-            for (int64_t e = 0; e < TG.n_experts; ++e)
-                rb[(size_t) e] = (!pruned.empty() && pruned[(size_t) (l * TG.n_experts + e)]) ? (a.prune_penalty > 0 ? -a.prune_penalty : -1e30f)
-                               : (bias_now && a.route_bias != 0.0f && !mc.cpu_only && resident_now(l, e)) ? a.route_bias
-                               : (bias_now && a.route_bias_remote != 0.0f && tier.in_remote(l, e)) ? a.route_bias_remote
-                               : (bias_now && a.route_bias_file != 0.0f && !resident_now(l, e) &&
-                                  !ds41_tier_for(pipe, (int) l).in_arena(l, e)) ? -a.route_bias_file : 0.0f;
-            for (int st = 0; st < pipe.n_stages(); ++st) {
-                if (l < pipe.layer_lo(st) || l >= pipe.layer_hi(st)) continue;
-                pipe.dense(st).set_route_bias((int) l, rb.data());
+            float * rb = rb_all.data() + (size_t) l * ne;
+            const auto & tl = ds41_tier_for(pipe, (int) l);
+            for (int64_t e = 0; e < TG.n_experts; ++e) {
+                if (has_pruned && pruned[(size_t) (l * TG.n_experts + e)]) {
+                    rb[(size_t) e] = prune_val;
+                    continue;
+                }
+                const bool res = (do_vram || do_file) && resident_now(l, e);
+                if (do_vram && res) rb[(size_t) e] = a.route_bias;
+                else if (do_remote && tier.in_remote(l, e)) rb[(size_t) e] = a.route_bias_remote;
+                else if (do_file && !res && !tl.in_arena(l, e)) rb[(size_t) e] = -a.route_bias_file;
+                else rb[(size_t) e] = 0.0f;
             }
+        }
+        for (int st = 0; st < pipe.n_stages(); ++st) {
+            const int l0 = std::max(0, (int) pipe.layer_lo(st));
+            const int l1 = std::min((int) TG.n_layers, (int) pipe.layer_hi(st));
+            if (l0 < l1) pipe.dense(st).set_route_biases(l0, l1, rb_all.data() + (size_t) l0 * ne);
         }
     };
     apply_bias();   // the prune part now (the prompt routes with it); route_bias again once the VRAM cache is seeded
