@@ -772,6 +772,18 @@ void ExpertPool::diag(std::FILE* f) const {
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+    if (tasks_ == 0) {
+        if (const char* te = std::getenv("STRATA_POOL_TASKS")) {
+            const int tv = std::atoi(te);
+            if (tv > 0 && tv <= kMaxTasks) tasks_ = tv;
+        }
+    }
+    if (n_workers <= 0) {
+        if (const char* we = std::getenv("STRATA_POOL_WORKERS")) {
+            const int wv = std::atoi(we);
+            if (wv > 0) n_workers = wv;
+        }
+    }
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
@@ -1361,7 +1373,9 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
 }
 
 int ExpertPool::phase_tasks(int64_t rows) const {
-    return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
+    const int threads = n_ + (host_works_ ? 1 : 0);
+    const int def = (std::min)(kMaxTasks, (topo_.is_hybrid ? 9 : 3) * threads);
+    return (int) (std::min)(rows, (int64_t) (tasks_ == 0 ? def : tasks_));
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {

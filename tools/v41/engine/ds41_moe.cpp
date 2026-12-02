@@ -284,7 +284,7 @@ struct ReadPool {
     // s11 (2026-10-14, PM9A1 Gen4 x4): 8 x 8 parts -> 32 x 32 cut file-tier ms per blob ~17% (code 1925 -> 1606 ms
     // for the same 647 blobs), decode +4-5%; 64 was slower in the O_DIRECT microbench
     static int n_threads() {
-        static const int n = std::getenv("STRATA_D3_READERS") ? std::max(1, std::min(64, std::atoi(std::getenv("STRATA_D3_READERS")))) : 32;
+        static const int n = std::getenv("STRATA_D3_READERS") ? std::max(1, std::min(64, std::atoi(std::getenv("STRATA_D3_READERS")))) : 16;
         return n;
     }
     std::vector<std::thread> th;
@@ -680,6 +680,10 @@ struct Gpu {
     std::unique_ptr<ChunkCpu> ccpu;        ///< STRATA_CHUNK_CPU: the CPU's share of a prompt chunk (null = never used)
     std::unique_ptr<SpecStash> spec;   ///< spec_read's stash (opened on first use)
     std::unique_ptr<ReadPool> rpool;   ///< D3's file-tier readers (persistent; created on first use)
+    cudaStream_t d3_dense_s = nullptr;
+    cudaEvent_t ev_d3_done = nullptr;
+    bool d3_pending = false;
+    int64_t d3_pending_layer = -1;
     // STRATA_FILE_DEFER (gpu_run_n_ex): a layer's deferred file-tier reads and q8_1 rows, by layer parity (layer l's
     // are consumed by layer l+1's call while layer l+1 defers into the other half); created on first use
     std::unique_ptr<ReadPool> rpool_def[2];
@@ -929,6 +933,11 @@ struct Gpu {
     }
 
     void close() {
+        if (d3_pending && ev_d3_done) {
+            cudaEventSynchronize(ev_d3_done);
+            d3_pending = false;
+            d3_pending_layer = -1;
+        }
         if (s_dem) cudaStreamSynchronize(s_dem);   // its D2H reads d_stage and writes the arena
         for (auto& e : ev)
             if (e) cudaEventDestroy(e);
@@ -979,6 +988,7 @@ struct Gpu {
         for (void* p : bufs)
             if (p) cudaFree(p);
         if (ev_pf) cudaEventDestroy(ev_pf);
+        if (ev_d3_done) cudaEventDestroy(ev_d3_done);
         if (ev_lru) cudaEventDestroy(ev_lru);
         for (cudaEvent_t e : ev_pfe)
             if (e) cudaEventDestroy(e);
@@ -1033,6 +1043,14 @@ struct Gpu {
 bool demote_async_on() {
     static const bool on = std::getenv("STRATA_DEMOTE_ASYNC") && std::getenv("STRATA_DEMOTE_ASYNC")[0] == '1';
     return on;
+}
+
+bool d3_sync_pending(Gpu& gp) {
+    if (!gp.d3_pending) return false;
+    if (gp.ev_d3_done) ck(cudaEventSynchronize(gp.ev_d3_done), "d3 pending sync");
+    gp.d3_pending = false;
+    gp.d3_pending_layer = -1;
+    return true;
 }
 /// STRATA_LRU_LATE=1 (opt-in, rb30; needs STRATA_DEMOTE_ASYNC): a graph-hit layer (STRATA_HIT_PF) that promotes a
 /// prefetched expert into a victim slot no longer waits on the host for those copies before it returns - its finish +
@@ -3184,6 +3202,7 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
         ck(cudaMallocHost((void**) &gp.h_dummy, (size_t) im_->blob), "h_dummy");
         std::memset(gp.h_dummy, 0, (size_t) im_->blob);
     }
+    ck(cudaEventCreateWithFlags(&gp.ev_d3_done, cudaEventDisableTiming), "ev_d3_done");
     // a geometry whose blob size varies per layer opens its cache at the seed, sized to the ranked experts
     // A uniform geometry with an AUTO slot budget (slot_gib > 0, no --slots) opens at the seed too, sized by that
     // budget: there cfg.slots is the whole model (ds41_generate: n_layers * n_experts), so opening here asked for every
@@ -4044,21 +4063,32 @@ static bool p2p_plan(Ds41MoeImpl& im, Gpu& gp, int64_t layer, int64_t e, P2PPlan
 
 #endif
 
+static int64_t spec_seq_for(const Ds41MoeImpl& im, int64_t layer) {
+    if (layer < 0 || layer >= im.g.n_layers || !im.g.routed(layer)) return -1;
+    int64_t delta = 0;
+    if (layer > im.run_layer) {
+        for (int64_t r = std::max<int64_t>(0, im.run_layer + 1); r <= layer; ++r)
+            if (im.g.routed(r)) ++delta;
+    } else {
+        for (int64_t r = im.run_layer + 1; r < im.g.n_layers; ++r)
+            if (im.g.routed(r)) return -1;
+        for (int64_t r = 0; r <= layer; ++r)
+            if (im.g.routed(r)) ++delta;
+    }
+    return delta > 0 ? im.run_seq + delta : -1;
+}
+
 void Ds41MoeTier::spec_read_any(int64_t layer, const int32_t* ids, int n) {
 #if defined(DS4_MOE_CUDA) && defined(STRATA_XOLP2P)
-    // STRATA_LA_ARENA: as spec_read's P2P branch, but ARENA experts too (only VRAM-resident ones are skipped) - the
-    // NVMe lane takes them off the host RAM bus.  P2P only: without the VRAM stash this would just add RAM traffic.
     Ds41MoeImpl& im = *im_;
     if (!im.inited || !im.gpu || !im.blobs || im.cfg.cpu_only || !ids || n <= 0) return;
-    if (layer <= im.run_layer || layer >= im.g.n_layers || !im.g.routed(layer)) return;
+    const int64_t seq = spec_seq_for(im, layer);
+    if (seq < 0) return;
     Gpu& gp = *im.gpu;
     if (!p2p_ready(im, gp) || !gp.pspec) return;
-    const int64_t seq = im.run_seq + (layer - im.run_layer);
     for (int i = 0; i < n; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= im.g.n_experts || resident(layer, e)) continue;
-        // STRATA_LA_ARENA_BUSY (default 2): arena guesses only while fewer stashed blobs than this are still in flight -
-        // they are a bonus; a demand read must never queue behind them (chain7: 2 guesses/layer flooded the SSD)
         static const int la_busy = std::getenv("STRATA_LA_ARENA_BUSY") ? std::atoi(std::getenv("STRATA_LA_ARENA_BUSY")) : 2;
         P2PPlan p;
         if (p2p_plan(im, gp, layer, e, p) && gp.pspec->issue(layer, e, seq, im.run_seq, p, std::max(1, la_busy))) ++im.st.spec_issued;
@@ -4071,21 +4101,18 @@ void Ds41MoeTier::spec_read_any(int64_t layer, const int32_t* ids, int n) {
 void Ds41MoeTier::spec_read(int64_t layer, const int32_t* ids, int n, bool d3) {
 #if defined(DS4_MOE_CUDA)
     Ds41MoeImpl& im = *im_;
-    // d3: the caller is the verify pass, whose FILEG path takes stashed blobs under arena_adapt too; gpu_run's
-    // arena_adapt path copies a stashed blob into its arena slot instead of reading it
     (void) d3;
     if (!im.inited || !im.gpu || !im.blobs || im.cfg.cpu_only || !ids || n <= 0) return;
-    if (layer <= im.run_layer || layer >= im.g.n_layers || !im.g.routed(layer)) return;
+    const int64_t seq = spec_seq_for(im, layer);
+    if (seq < 0) return;
     Gpu& gp = *im.gpu;
-    const int64_t seq0 = im.run_seq + (layer - im.run_layer);   // decode: one gpu_run per layer
 #ifdef STRATA_XOLP2P
-    // STRATA_P2P: the guesses go NVMe -> VRAM (P2PSpec) - a wasted one costs drive time, not host RAM bandwidth
     if (p2p_ready(im, gp) && gp.pspec) {
         for (int i = 0; i < n; ++i) {
             const int32_t e = ids[i];
             if (e < 0 || e >= im.g.n_experts || resident(layer, e) || in_arena(layer, e)) continue;
             P2PPlan p;
-            if (p2p_plan(im, gp, layer, e, p) && gp.pspec->issue(layer, e, seq0, im.run_seq, p)) ++im.st.spec_issued;
+            if (p2p_plan(im, gp, layer, e, p) && gp.pspec->issue(layer, e, seq, im.run_seq, p)) ++im.st.spec_issued;
         }
         return;
     }
@@ -4094,7 +4121,6 @@ void Ds41MoeTier::spec_read(int64_t layer, const int32_t* ids, int n, bool d3) {
         gp.spec = std::make_unique<SpecStash>();
         if (!gp.spec->open(im.blobs, im.blob)) { gp.spec.reset(); return; }
     }
-    const int64_t seq = im.run_seq + (layer - im.run_layer);   // decode: one gpu_run per layer
     for (int i = 0; i < n; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= im.g.n_experts || resident(layer, e) || in_arena(layer, e)) continue;
@@ -4145,6 +4171,10 @@ void Ds41MoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int m
     if (!ids || n <= 0 || max_slots <= 0 || !im_->g.routed(layer)) return;
     Gpu& gp = *im_->gpu;
     if (!gp.s_pf || !gp.d_pf) return;   // allocated with pf_b > 0 (the decode default)
+    if (gp.d3_pending) {
+        if (gp.d3_pending_layer == layer) d3_sync_pending(gp);
+        else if (gp.ev_d3_done) ck(cudaStreamWaitEvent(gp.s_pf, gp.ev_d3_done, 0), "pf wait d3");
+    }
     if (demote_async_on()) dem_drain(gp, layer);   // the DMAs read this layer's arena slots
     const int nb = std::min(max_slots, (int) Ds41MoeConfig::kMaxPf);
     for (int i = 0; i < n && im_->pf_n < nb; ++i) {
@@ -4174,6 +4204,10 @@ void Ds41MoeTier::prefetch(int64_t layer, const int32_t* top16, int n) {
     if (!im_->gpu || im_->cfg.cpu_only || im_->cfg.pf_b <= 0 || im_->cfg.no_cache || !im_->gpu->cache) return;
     if (!top16 || n <= 0 || !im_->g.routed(layer)) return;
     Gpu& gp = *im_->gpu;
+    if (gp.d3_pending) {
+        if (gp.d3_pending_layer == layer) d3_sync_pending(gp);
+        else if (gp.s_pf && gp.ev_d3_done) ck(cudaStreamWaitEvent(gp.s_pf, gp.ev_d3_done, 0), "pf wait d3");
+    }
     if (demote_async_on()) dem_drain(gp, layer);   // the DMAs read this layer's arena slots
     n = std::min(n, (int) Ds41MoeConfig::kPredW);
     int nb;
@@ -4634,6 +4668,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     auto BLX = [&](int32_t e) { return im.bl[(size_t) im.g.cls(layer, e)]; };   // an expert's blob (the bytes a DMA moves)
     const bool lru = im.cfg.vram_lru && gp.cache && !im.cfg.no_cache;   // uniform (DS4) too: every slot fits any blob
     static const bool dem_async = demote_async_on();
+    d3_sync_pending(gp);
     lru_settle(gp);   // STRATA_LRU_LATE: the previous layer's deferred vram_lru copies
     if (dem_async) dem_drain(gp, layer);   // the last token's demotions into this layer's arena slots
     ++im.run_seq;
@@ -6043,6 +6078,7 @@ void quantize_rows_q8_1(const float* x, void* xq, int64_t H, int nt, cudaStream_
 bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const float* w, const float* x_host,
                float* out) {
     Gpu& gp = *im.gpu;
+    d3_sync_pending(gp);
     if (demote_async_on()) dem_drain(gp, -1);   // (STRATA_DEMOTE_ASYNC: none is in flight past a decode token)
     const int64_t H = im.g.n_embd;
     const int64_t K = im.g.top_k;
@@ -6236,6 +6272,7 @@ bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const
 bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const float* w,
                   const float* x_host, float* out, void* out_dev) {
     Gpu& gp = *im.gpu;
+    const bool d3_synced = d3_sync_pending(gp);
     if (demote_async_on()) dem_drain(gp, -1);   // (STRATA_DEMOTE_ASYNC: none is in flight past a decode token)
     const int64_t H = im.g.n_embd;
     const int64_t K = im.g.top_k;
@@ -6268,6 +6305,10 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             if (ue[i] == ids[j]) u = i;
         if (u < 0) { u = nu; ue[nu++] = ids[j]; }
         ent_u[j] = u;
+    }
+    if (gp.spec) {
+        static const bool spec_cancel_d3 = !(std::getenv("STRATA_SPEC_CANCEL") && std::getenv("STRATA_SPEC_CANCEL")[0] == '0');
+        if (spec_cancel_d3) gp.spec->cancel_unrouted(layer, im.run_seq, ue, nu);
     }
     // ---- classify: resident slot / prefetch staging / miss ----
     // FILEG: a file-tier miss read to pinned staging, run on the card; REMOTE: held by the STRATA_DS41_REMOTE helper
@@ -6425,6 +6466,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // a blob a spec_read (STRATA_D3_SPEC) already brought in sits in the stash: the DMA sources it there, and under
     // arena_adapt it is copied into its victim slot after the DMAs are queued (fg_copy); the rest are read now
     uint8_t* fg_copy[kMaxFg] = {};
+    int fg_spec_si[kMaxFg];
+    std::fill(fg_spec_si, fg_spec_si + kMaxFg, -1);
+    int nspec_pend = 0;
     int fread_b[kMaxFg], nfr = 0;
     // STRATA_P2P spec slots this call will take, collected only AFTER its own demand reads have started (a slot still
     // being read used to be waited for here, before the misses were even issued: LA_SPEC 4 lost ~8 ms/pass that way)
@@ -6492,11 +6536,13 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             continue;
         }
 #endif
-        const uint8_t* stashed = gp.spec ? gp.spec->take(layer, ue[fg_u[b]], im.run_seq) : nullptr;
-        if (stashed) {
+        const int si = gp.spec ? gp.spec->find(layer, ue[fg_u[b]], im.run_seq) : -1;
+        if (si >= 0) {
             ++im.st.spec_hits;
-            fg_src[b] = stashed;
+            fg_spec_si[b] = si;
+            fg_src[b] = nullptr;
             fg_copy[b] = vslot;
+            ++nspec_pend;
         } else {
             fg_src[b] = vslot ? vslot : gp.h_fstage + (size_t) b * (size_t) B;
             fread_b[nfr++] = b;
@@ -6548,12 +6594,19 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
         std::fwrite(rec, 4, (size_t) n, im.trace);
     }
-    if (any_vic) {   // nothing still in flight from an EARLIER call (a gpu_run decode skips its layer sync) reads or
-                     // writes a victim slot while the reader threads below fill it from the CPU
-        if (gp.s_pf) ck(cudaStreamSynchronize(gp.s_pf), "d3 arena-adapt pf sync");
-        ck(cudaStreamSynchronize(gp.s), "d3 arena-adapt sync");
+    if (any_vic) {
+        bool any_vic_pf = false;
+        for (int b = 0; b < nfg && !any_vic_pf; ++b) {
+            if (fg_vic[b] < 0) continue;
+            for (int j = 0; j < im.pf_n; ++j)
+                if (im.pf_e[j] == fg_vic[b]) { any_vic_pf = true; break; }
+        }
+        if (any_vic_pf && gp.s_pf) ck(cudaStreamSynchronize(gp.s_pf), "d3 arena-adapt pf sync");
+        if (!d3_synced) {
+            ck(cudaStreamSynchronize(gp.s), "d3 arena-adapt sync");
+            if (gp.s_dn) ck(cudaStreamSynchronize(gp.s_dn), "d3 arena-adapt dn sync");
+        }
         if (gp.s_dc) ck(cudaStreamSynchronize(gp.s_dc), "d3 arena-adapt dc sync");
-        if (gp.s_dn) ck(cudaStreamSynchronize(gp.s_dn), "d3 arena-adapt dn sync");   // idle between calls; cheap
     }
 #ifdef STRATA_XOLP2P
     // ---- STRATA_P2P=1: file-tier blobs straight from the NVMe into a VRAM ring (xolp2p) - no host RAM at all (the host
@@ -6599,13 +6652,12 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     const double tfg = nfg > 0 ? now_ms() : 0;
     if (nfr > 0 || n_pj > 0) {
         if (!gp.rpool) gp.rpool = std::make_unique<ReadPool>();
-        // STRATA_D3_PARTS: a call's read budget in parts (default 32 = the readers, split over its blobs)
         static const int d3_parts = std::getenv("STRATA_D3_PARTS") ? std::max(1, std::atoi(std::getenv("STRATA_D3_PARTS"))) : 32;
         const int parts = std::max(1, std::min(d3_parts, d3_parts / std::max(1, nfr)));
         const size_t n_host = (size_t) nfr * (size_t) parts;
         gp.rpool->start(n_host + n_pj, [&, parts, n_host](size_t r) {
 #ifdef STRATA_XOLP2P
-            if (r >= n_host) {   // a P2P request: the NVMe DMAs straight into the VRAM ring
+            if (r >= n_host) {
                 const P2PJob& j = p2p_jobs[r - n_host];
                 std::string why;
                 if (!j.rf->read(j.off, j.len, j.dst, &why)) {
@@ -6906,8 +6958,12 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     auto finish_file_reads = [&]() {
         if (nfg > 0) {
             const bool waited = nfr > 0 || n_pj > 0;
-            const double tw = (waited || npend > 0) ? now_ms() : 0.0;
+            const double tw = (waited || npend > 0 || nspec_pend > 0) ? now_ms() : 0.0;
             if (waited) gp.rpool->wait();
+            if (nspec_pend > 0) {
+                for (int b = 0; b < nfg; ++b)
+                    if (fg_spec_si[b] >= 0) fg_src[b] = gp.spec->wait(fg_spec_si[b]);
+            }
 #ifdef STRATA_XOLP2P
             for (int i = 0; i < npend; ++i) {
                 const int b = fg_pend[i];
@@ -6917,7 +6973,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 fg_src[b] = dst;
             }
 #endif
-            if (waited || npend > 0) im.st.fwait_ms += now_ms() - tw;
+            if (waited || npend > 0 || nspec_pend > 0) im.st.fwait_ms += now_ms() - tw;
             im.st.file_tier += nfg - nla;
             im.st.file_ms += now_ms() - tfg;
         }
@@ -6988,7 +7044,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                     }
                     jb->nact[jb->nt] = slot;
                 }
-                jb->out[jb->nt] = im.parts_n.data() + (size_t) j * (size_t) H;
+                jb->out[jb->nt] = out_dev ? (float*) gp.h_parts + (size_t) j * (size_t) H
+                                          : im.parts_n.data() + (size_t) j * (size_t) H;
                 ++jb->nt;
             }
         }
@@ -7011,6 +7068,10 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
         xmark(4);
     };
+    auto do_fg_copy = [&]() {
+        for (int b = 0; b < nfg; ++b)
+            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
+    };
     if (d3_file_overlap) {
         launch_site(PCIE, false);
         run_cpu_pool();
@@ -7020,8 +7081,6 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
             ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
         }
-        for (int b = 0; b < nfg; ++b)
-            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
         xmark(2);
     } else {
         finish_file_reads();
@@ -7030,8 +7089,6 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
             ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
         }
-        for (int b = 0; b < nfg; ++b)
-            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
         xmark(2);
         run_cpu_pool();
     }
@@ -7076,13 +7133,18 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         // ---- the weighted sum on the card, per token (as run_to_dev): the pool's rows go up into their
         // routing-index rows of d_parts, the pass's weights through the metadata block, and decode_rows_sum
         // adds one token's K rows in double - the host loop, bit for bit. ----
+        const float* h_parts_dev = (NE <= 64) ? (const float*) strata::kernels::host_dev_ptr(gp.h_parts) : nullptr;
+        uint64_t cpu_mask = 0;
         for (int j = 0; j < NE; ++j) {
             if (w[j] == 0.0f) continue;
             if (cls[ent_u[j]] != CPU) continue;
-            float* hrow = (float*) gp.h_parts + (size_t) j * (size_t) H;
-            std::memcpy(hrow, im.parts_n.data() + (size_t) j * (size_t) H, (size_t) H * 4);
-            ck(cudaMemcpyAsync((float*) gp.d_parts + (size_t) j * (size_t) H, hrow, (size_t) H * 4, cudaMemcpyHostToDevice,
-                               gp.s), "cpu row h2d");
+            if (h_parts_dev) {
+                cpu_mask |= (1ull << j);
+            } else {
+                float* hrow = (float*) gp.h_parts + (size_t) j * (size_t) H;
+                ck(cudaMemcpyAsync((float*) gp.d_parts + (size_t) j * (size_t) H, hrow, (size_t) H * 4, cudaMemcpyHostToDevice,
+                                   gp.s), "cpu row h2d");
+            }
         }
         const size_t o_w = 0;   // [0, kMetaW): the pass's weights (NE <= kMaxEnt floats); the launches' metadata sits above
         static_assert(sizeof(float) * kMaxEnt <= 1024, "the weights must fit below kMetaW");
@@ -7091,10 +7153,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             for (int i = 0; i < im.fdef.nent; ++i) ((float*) (gp.h_meta + o_w))[im.fdef.ent_j[i]] = 0.0f;
         ck(cudaMemcpyAsync((uint8_t*) gp.d_meta + o_w, gp.h_meta + o_w, sizeof(float) * (size_t) NE, cudaMemcpyHostToDevice,
                            gp.s), "sum weights");
-        for (int t = 0; t < nt; ++t)
-            strata::kernels::decode_rows_sum((const float*) gp.d_parts + (size_t) t * (size_t) K * (size_t) H,
-                                             (const float*) ((uint8_t*) gp.d_meta + o_w) + (size_t) t * (size_t) K,
-                                             (int) K, H, (float*) out_dev + (size_t) t * (size_t) H, gp.s);
+        strata::kernels::decode_rows_sum_batch_sel((const float*) gp.d_parts, h_parts_dev, cpu_mask,
+                                                   (const float*) ((uint8_t*) gp.d_meta + o_w),
+                                                   (int) K, H, nt, (float*) out_dev, gp.s);
         if (prev.on && prev.layer + 1 == layer && prev.nt == nt) {
             // ---- STRATA_FILE_DEFER: the previous layer's deferred experts join this layer's routed sum.  Their reads
             // ran while this call worked; the blobs go up into d_stage slots 0..n-1 (every kernel of this call that
@@ -7148,9 +7209,23 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 std::fprintf(stderr, "ds41_moe: STRATA_FILE_DEFER=%d: %lld layer calls, %lld experts deferred, %lld dropped\n",
                              defer_r, (long long) im.fdef_layers, (long long) im.fdef_experts, (long long) im.fdef_dropped);
         }
-        ck(cudaStreamSynchronize(gp.s), "sum sync");
+        do_fg_copy();
+        static const bool d3_async_handoff = !(std::getenv("STRATA_D3_ASYNC_HANDOFF") && std::getenv("STRATA_D3_ASYNC_HANDOFF")[0] == '0');
+        static const bool chk_lru = std::getenv("DS41_CHECK_LRU") != nullptr;
+        static const bool chk_arena = std::getenv("DS41_CHECK_ARENA") != nullptr;
+        const bool can_async = d3_async_handoff && gp.d3_dense_s && gp.ev_d3_done &&
+                               !prev.on && !im.fdef.on && !gp.remote && !chk_lru && !chk_arena && !xprof;
+        if (can_async) {
+            ck(cudaEventRecord(gp.ev_d3_done, gp.s), "d3 done record");
+            ck(cudaStreamWaitEvent(gp.d3_dense_s, gp.ev_d3_done, 0), "d3 dense wait");
+            gp.d3_pending = true;
+            gp.d3_pending_layer = layer;
+        } else {
+            ck(cudaStreamSynchronize(gp.s), "sum sync");
+        }
     } else {
         ck(cudaMemcpyAsync(gp.h_parts, gp.d_parts, (size_t) NE * (size_t) H * 4, cudaMemcpyDeviceToHost, gp.s), "d2h parts");
+        do_fg_copy();
         ck(cudaStreamSynchronize(gp.s), "layer sync");
         const float* gpu_parts = (const float*) gp.h_parts;
         int32_t rrow_of[kMaxEnt];   // routing index -> the helper's row (-1: not sent, weight 0)
@@ -8859,6 +8934,7 @@ void chunk_pstage_next(Ds41MoeImpl& im, int64_t layer, int n) {
 
 bool chunk_classes(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, const float* w, const float* x, float* out,
                    void* out_dev, const float* x_dev = nullptr) {
+    if (im.gpu) d3_sync_pending(*im.gpu);
     // chunk_prefetch: make this layer's file-tier experts available in a slab (and start the next layer's read), so
     // the passes below DMA out of pinned memory instead of reading NVMe on their critical path (a no-op when off).
     chunk_pf_prepare(im, layer, n);
@@ -9189,6 +9265,14 @@ int32_t Ds41MoeTier::hit_pf_fault() const {
 
 void Ds41MoeTier::set_after_gpu(std::function<void()> f) { im_->after_gpu = std::move(f); }
 
+void Ds41MoeTier::set_dense_stream(void* cuda_stream) {
+#if defined(DS4_MOE_CUDA)
+    if (im_->gpu) im_->gpu->d3_dense_s = (cudaStream_t) cuda_stream;
+#else
+    (void) cuda_stream;
+#endif
+}
+
 bool Ds41MoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, float* out) {
     if (!im_->inited || !im_->pool) return false;
     if (!ids || !w || !x || !out || nt < 1 || nt > kMaxTok) return false;
@@ -9277,6 +9361,8 @@ void Ds41MoeTier::release_cache() {
 #if defined(DS4_MOE_CUDA)
     if (!im_->gpu || !im_->gpu->cache) return;
     cudaDeviceSynchronize();   // no copy or kernel may still read a slot
+    im_->gpu->d3_pending = false;
+    im_->gpu->d3_pending_layer = -1;
     // warm_reseed (STRATA_WARM_RESEED=1 = on; OFF by default until it shows an effect): before the slots go, record
     // what held them and when it was last used.  The seed after this release puts those experts back first, so a
     // decode that follows a prompt turn starts from the set this conversation routes to instead of the global rank
@@ -9321,6 +9407,7 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
 #if defined(DS4_MOE_CUDA)
     // every refusal says why (s6: the first A/B never kept the cache and logged nothing)
     if (!im_->gpu || !im_->gpu->cache) { err = "no VRAM cache"; return -1; }
+    d3_sync_pending(*im_->gpu);
     if (!im_->gpu->cache->segmented()) { err = "the cache is not segmented"; return -1; }
     // The layer-major path does not perform LRU admission. Keep its live slot
     // mapping, remove the tail, and restore those exact (slot, layer, expert)
@@ -9886,6 +9973,7 @@ static void rebal_cancel(Ds41MoeImpl& im) {
 void Ds41MoeTier::rebalance_begin_prompt() {
 #if defined(DS4_MOE_CUDA)
     if (!im_ || !im_->gpu || !im_->gpu->arena.base || im_->cfg.cpu_only) return;
+    d3_sync_pending(*im_->gpu);
     if (!im_->rebal) {   // on by default (s5: -10% small-turn prefill, e2e 21/21 10/10 3/3); STRATA_ARENA_REBAL=0 turns it off
         static const bool on = !(std::getenv("STRATA_ARENA_REBAL") && std::getenv("STRATA_ARENA_REBAL")[0] == '0');
         if (!on) return;
@@ -10008,6 +10096,8 @@ void Ds41MoeTier::rebalance_tick(bool request_end) {
     if (!request_end && (!r.decode_reads || (++r.passes % r.every) != 0)) return;
     if ((int) r.inflight.size() >= r.max_inflight) return;
     cudaDeviceSynchronize();   // no copy or kernel may still touch a slot we retire
+    im_->gpu->d3_pending = false;
+    im_->gpu->d3_pending_layer = -1;
     rebal_retire(*im_, request_end ? r.end_batch : r.per_tick);
 #else
     (void) request_end;

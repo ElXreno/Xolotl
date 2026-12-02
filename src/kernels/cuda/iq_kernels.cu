@@ -4427,6 +4427,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
+#include "fork/fork_ds41_experts.cuh"
 // ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
 // (opt-in, default off; cc 6.0 only).  native_down_multi_kernel's IQ4_NL (K 40, n_ff 640) and Q2_0 (K 20) rows read each
 // weight as 2-byte loads, an item at a time, straight from global memory, and a block (32 / 16 rows) waits on that.
@@ -6707,6 +6708,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (gs_done) check("native_expert_grouped/gu+swiglu");
     }
 #if STRATA_EXP_LAYOUTS
+    static const bool exp_mode_env = std::getenv("STRATA_EXP_MODE") != nullptr;
+    const bool ds41_fast = !prom_large && ((em0 == 0 && g_exp_mode < 0 && !exp_mode_env && ds41_expkern_on()) || em0 == 9);
+    if (!gs_done && !fused_gu && ds41_fast && !situ && !nib_layout(L) && g_exp_phase != 2 && !v1 &&
+        !(lora && lora->a_d != nullptr) && (L.up_type < 0 || L.up_type == L.gu_type) &&
+        !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+        gs_done = launch_ds41_gu_dispatch(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+        if (gs_done) {
+            check("native_expert_grouped/ds41 gu+swiglu");
+            if (g_exp_phase == 3) return;
+        }
+    }
+#endif
+#if STRATA_EXP_LAYOUTS
     if (g_exp_phase != 2 && !fused_gu && !gs_done) {
 #else
     if (g_exp_phase != 2 && !gs_done) {
@@ -6806,6 +6820,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
 #if STRATA_EXP_LAYOUTS
+    if (ds41_fast && launch_ds41_down_dispatch(L, gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out)) {
+        check("native_expert_grouped/ds41 down");
+        if (lora && lora->a_d && lora->ent_lo < lora->ent_hi && std::getenv("GLM_LORA_NO_DOWN") == nullptr) {
+            lora_down_kernel<<<(unsigned) (lora->ent_hi - lora->ent_lo), 256, 0, s>>>(
+                lora->ent_exp, ent_dst, lora->a_d, lora->b_d, h, L.n_ff, L.n_embd, lora->n_experts,
+                (int32_t) lora->ent_lo, (int32_t) lora->ent_hi, out);
+            check("native_expert_grouped/lora down");
+        }
+        return;
+    }
     const int em0d = sm75_down_em(em0, cap_groups);
     int dev_d = 0;
     cudaGetDevice(&dev_d);

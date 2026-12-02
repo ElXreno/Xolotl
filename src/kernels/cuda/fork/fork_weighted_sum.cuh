@@ -45,6 +45,38 @@ void decode_rows_sum(const float* parts, const float* w, int K, int64_t H, float
     check("decode_rows_sum");
 }
 
+__global__ void decode_rows_sum_batch_sel_kernel(const float* __restrict__ parts, const float* __restrict__ host_parts,
+                                                 uint64_t host_mask, const float* __restrict__ w, int K, int64_t H,
+                                                 int nt, float* __restrict__ out) {
+    const int t = (int) blockIdx.y;
+    if (t >= nt) return;
+    const int64_t base_k = (int64_t) t * K;
+    const float* wt = w + base_k;
+    float* ot = out + (int64_t) t * H;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < H; i += (int64_t) gridDim.x * blockDim.x) {
+        double s = 0.0;
+        for (int k = 0; k < K; ++k) {
+            const float wk = wt[k];
+            if (wk == 0.0f) continue;
+            const int64_t j = base_k + k;
+            const float v = (host_parts && j < 64 && ((host_mask >> j) & 1ull))
+                ? host_parts[j * H + i]
+                : parts[j * H + i];
+            s = __dadd_rn(s, __dmul_rn((double) wk, (double) v));
+        }
+        ot[i] = (float) s;
+    }
+}
+
+void decode_rows_sum_batch_sel(const float* parts, const float* host_parts, uint64_t host_mask, const float* w,
+                               int K, int64_t H, int nt, float* out, void* stream) {
+    if (nt <= 0) return;
+    const unsigned blocks = (unsigned) std::min<int64_t>((H + 255) / 256, 1024);
+    const dim3 grid(blocks, (unsigned) nt);
+    decode_rows_sum_batch_sel_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, host_parts, host_mask, w, K, H, nt, out);
+    check("decode_rows_sum_batch_sel");
+}
+
 // decode_rows_sum_kernel with row k taken from host_rows (pinned host memory, read over PCIe) when sel[k] != 0: the same
 // values summed in the same order with the same double operations, so the same bits; w and sel are launch parameters.
 __global__ void decode_rows_sum_sel_kernel(const float* __restrict__ parts, const float* __restrict__ host_rows,

@@ -8,6 +8,7 @@
 #include "ds41_ops.hpp"
 
 #include "ggml-alloc.h"
+#include "ggml-impl.h"
 
 #ifdef STRATA_ENABLE_CUDA
 #include <cuda_runtime.h>
@@ -37,7 +38,7 @@ struct Ds41DSpark::Impl {
     std::unique_ptr<GgufModel> side, main;
     Ds41Geometry g;
     ggml_backend_t be = nullptr;
-    int64_t D = 0, HC = 0, DH = 0, NH = 0, OG = 0, OL = 0, OGD = 0, NE = 0, NU = 0, NFF = 0, V = 0, BS = 0, KM = 0, K_FIX = 0;
+    int64_t D = 0, HC = 0, DH = 0, NH = 0, OG = 0, OL = 0, OGD = 0, NE = 0, NU = 0, NFF = 0, V = 0, BS = 0, OUT_BS = 0, KM = 0, K_FIX = 0;
     bool is_gpu = false;
     ggml_context * wctx = nullptr;
     ggml_backend_buffer_t wbuf = nullptr;
@@ -371,6 +372,7 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     const Ds41Geometry & G = im.g;
     im.D = G.n_embd; im.HC = G.hc; im.DH = G.d_head; im.NH = G.n_head; im.OG = G.o_groups; im.OL = G.o_lora;
     im.OGD = G.n_head * G.d_head / G.o_groups; im.NFF = G.n_ff; im.V = G.vocab; im.BS = cfg.block; im.KM = cfg.max_append;
+    im.OUT_BS = (cfg.out_block > 0 && cfg.out_block < im.BS) ? cfg.out_block : im.BS;
     im.K_FIX = std::min<int64_t>(6, im.KM);
     im.NU = cfg.n_used;
     im.is_gpu = ggml_backend_dev_type(ggml_backend_get_device(im.be)) == GGML_BACKEND_DEVICE_TYPE_GPU;
@@ -605,11 +607,12 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, bool draft) {
         pre = f_pre;
     }
     ggml_tensor * hn = ggml_dsv4_hc_pre(c, x, pre);
-    ggml_tensor * lg = ggml_mul_mat(c, W("output.weight"), rms_w(hn, W("mtp.2.norm.weight")));
+    ggml_tensor * hn_out = OUT_BS < BS ? ggml_view_2d(c, hn, D, OUT_BS, hn->nb[1], 0) : hn;
+    ggml_tensor * lg = ggml_mul_mat(c, W("output.weight"), rms_w(hn_out, W("mtp.2.norm.weight")));
     ggml_mul_mat_set_prec(lg, GGML_PREC_F32);
     ggml_tensor * tok = i_bonus;
     ggml_tensor * out_ids = nullptr, * out_conf = nullptr;
-    for (int64_t i = 0; i < BS; ++i) {
+    for (int64_t i = 0; i < OUT_BS; ++i) {
         ggml_tensor * e = ggml_get_rows(c, W("mtp.2.markov_head.embed.weight"), tok);
         ggml_tensor * bias = ggml_mul_mat(c, W("mtp.2.markov_head.head.weight"), e);
         ggml_mul_mat_set_prec(bias, GGML_PREC_F32);
@@ -682,6 +685,7 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
         if (!im.draft_alloced) {
             if (!ggml_gallocr_reserve(im.ga_draft, gr.gf)) { im.err = "DSpark graph reserve failed"; return false; }
             if (!ggml_gallocr_alloc_graph(im.ga_draft, gr.gf)) { im.err = "DSpark graph allocation failed"; return false; }
+            gr.gf->uid = ggml_graph_next_uid();
             im.draft_alloced = true;
         }
     } else {
@@ -698,11 +702,12 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
     }
     if (draft) {
         if (ggml_backend_graph_compute_async(im.be, gr.gf) != GGML_STATUS_SUCCESS) { im.err = "DSpark graph compute failed"; return false; }
-        ggml_backend_tensor_get_async(im.be, gr.out_ids, im.h_ids, 0, (size_t) im.BS * 4);
-        ggml_backend_tensor_get_async(im.be, gr.out_conf, im.h_conf, 0, (size_t) im.BS * 4);
+        ggml_backend_tensor_get_async(im.be, gr.out_ids, im.h_ids, 0, (size_t) im.OUT_BS * 4);
+        ggml_backend_tensor_get_async(im.be, gr.out_conf, im.h_conf, 0, (size_t) im.OUT_BS * 4);
         ggml_backend_synchronize(im.be);
-        std::memcpy(ids, im.h_ids, (size_t) im.BS * 4);
-        std::memcpy(conf, im.h_conf, (size_t) im.BS * 4);
+        std::memcpy(ids, im.h_ids, (size_t) im.OUT_BS * 4);
+        std::memcpy(conf, im.h_conf, (size_t) im.OUT_BS * 4);
+        for (int64_t i = im.OUT_BS; i < im.BS; ++i) { ids[i] = 0; conf[i] = NEG_INF; }
     } else {
         if (ggml_backend_graph_compute(im.be, gr.gf) != GGML_STATUS_SUCCESS) { im.err = "DSpark graph compute failed"; return false; }
     }
