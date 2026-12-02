@@ -219,7 +219,9 @@ def _svc_init_ds41(self, engine, tokenizer, template, *a, **k):
     assert len(eos) == 1, eos
     self.stop_ids = set(eos)
     self.effort_end = False      # #458's tail-turn trick is Qwen text; V4.1's effort lives in the first system turn
-    self.literals = {**self.literals, E.IMAGE_PLACEHOLDER: "\U000f0e20"}
+    if E.IMAGE_PLACEHOLDER not in self.literals:
+        mark = chr(max((ord(v) for v in self.literals.values()), default=F.CONTROL_MARK0 - 1) + 1)
+        self.literals = dict(sorted({**self.literals, E.IMAGE_PLACEHOLDER: mark}.items(), key=lambda t: -len(t[0])))
 
 
 S.Service.__init__ = _svc_init_ds41
