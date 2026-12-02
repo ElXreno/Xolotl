@@ -124,7 +124,7 @@ inline std::string model_identity(const std::string& family, const std::string& 
     for (const auto& file : files) {
         struct stat st{};
         if (::stat(file.c_str(), &st) || !S_ISREG(st.st_mode)) return {};
-        out << ':' << file.size() << ':' << file << ':' << st.st_dev << ':' << st.st_ino << ':' << st.st_size
+        out << ':' << file.size() << ':' << file << ':' << st.st_ino << ':' << st.st_size
             << ':' << st.st_mtim.tv_sec << ':' << st.st_mtim.tv_nsec << ':' << st.st_ctim.tv_sec << ':' << st.st_ctim.tv_nsec;
     }
     // Keep catalogue identity bounded even for packs containing thousands of files.

@@ -149,6 +149,24 @@ class PersistentVisionIdentity(unittest.TestCase):
         two.spawn = (two.spawn[0], None, {'STRATA_PREFIX_CACHE_DIR': '/cache-b', 'STRATA_TEST_LOG': '/log-b'})
         self.assertEqual(one.persistence_namespace(), two.persistence_namespace())
 
+    def test_ephemeral_st_dev_change_across_reboot_preserves_identity(self):
+        vision = BoundVision(self.root, self.config)
+        before = vision.persistence_namespace()
+        real_stat = Path.stat
+        def shifted_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            return SimpleNamespace(
+                st_dev=st.st_dev + 7,
+                st_ino=st.st_ino,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+                st_ctime_ns=st.st_ctime_ns,
+                st_mode=st.st_mode,
+            )
+        with patch.object(Path, 'stat', shifted_stat):
+            after = vision.persistence_namespace()
+        self.assertEqual(before, after)
+
     def test_cuda_anonymous_deleted_scratch_is_not_a_deleted_library(self):
         vision = BoundVision(self.root, self.config)
         expected = vision.persistence_namespace()
