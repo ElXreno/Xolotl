@@ -525,6 +525,7 @@ public:
     /// card-side work (hits, PCIe share, vram_lru copies) - the dense half queues its tail graph there, behind the
     /// tier's kernels.  Cleared when it runs; a call that never gets there leaves it set (clear it with nullptr).
     void set_after_gpu(std::function<void()> f);
+    void set_dense_stream(void* cuda_stream);
     /// STRATA_HIT_FAST (decode, opt-in): queue `layer`'s routed hits ON `dense_stream` (a cudaStream_t), behind what it
     /// holds now - the attention graph that writes the routing (ids_dev / w_dev, top_k each) and the MoE input (x_dev)
     /// on the card - before the host has the routing.  A one-thread dispatch looks the routed experts up in a pinned

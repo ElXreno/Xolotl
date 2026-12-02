@@ -419,7 +419,10 @@ struct Ds41Dense::Impl {
     // landed, so each of those readbacks was a wait of its own.  The same bytes.
     ggml_backend_buffer_t rb_buf = nullptr;
     float * rb_fn = nullptr, * rb_wts = nullptr;
-    int32_t * rb_ids = nullptr, * rb_pred = nullptr;
+    int32_t * rb_ids = nullptr, * rb_pred = nullptr, * rb_la = nullptr, * rb_la2 = nullptr;
+    ggml_backend_buffer_t rb_logits_buf = nullptr;
+    float * rb_logits = nullptr;
+    size_t rb_logits_bytes = 0;
     // STRATA_RB_HOOK=1 (opt-in; needs the packet above and STRATA_ATTN_TAIL): the single-token attention graph and the
     // finish + prediction graph end with a kernel that writes their readbacks into the packet (no copy engine) and then
     // sets a flag word there; the host spins on the flag instead of a D2H copy per tensor + an event.
@@ -435,6 +438,7 @@ struct Ds41Dense::Impl {
     int ahead_il = -1;
     int64_t ahead_n = 0;
     bool ahead_shexp = false;
+    bool ahead_la_ok = false, ahead_la2_ok = false;
     ggml_backend_event_t ev_pred = nullptr;
     // STRATA_ATTN_TAIL: the single-token attention graphs leave the FFN hc mixes + the shared expert to a tail graph
     // (build_attn_tail) queued behind the routing readbacks; ev_route marks those readbacks.  tail_pending: a tail may
@@ -532,6 +536,7 @@ struct Ds41Dense::Impl {
         if (lp.ctx) ggml_free(lp.ctx);
         if (ev_pred) ggml_backend_event_free(ev_pred);
         if (ev_route) ggml_backend_event_free(ev_route);
+        if (rb_logits_buf) ggml_backend_buffer_free(rb_logits_buf);
         if (rb_buf) ggml_backend_buffer_free(rb_buf);
         if (embd_buf) ggml_backend_buffer_free(embd_buf);
         if (nbuf) ggml_backend_buffer_free(nbuf);
@@ -562,7 +567,12 @@ struct Ds41Dense::Impl {
     // step that failed between finish_predict_attn and its attn_router must not leave it to the next request
     void drop_ahead() {
         tail_need = -1;
-        if (ahead_il >= 0 || tail_pending) { ggml_backend_synchronize(backend); ahead_il = -1; ahead_n = 0; ahead_shexp = false; tail_pending = false; }
+        if (ahead_il >= 0 || tail_pending) {
+            ggml_backend_synchronize(backend);
+            ahead_il = -1; ahead_n = 0; ahead_shexp = false;
+            ahead_la_ok = ahead_la2_ok = false;
+            tail_pending = false;
+        }
     }
     bool upload_inputs(const int * tids, int n, int pos0, bool pack = false);
 };
@@ -823,7 +833,9 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
         // [D, rows_q + rows_kv] tensor (blk.L.attn_qkv_a.weight), so the single-token graph multiplies them as one
         // matrix (build_attn) - the same rows, the same bytes, no extra memory.  Same type and width, no requant.
         std::map<std::string, const TensorInfo *> fuse_kv;   // canonical attn_q_a name -> its layer's attn_kv
-        if (std::getenv("STRATA_QKV_FUSE") && std::getenv("STRATA_QKV_FUSE")[0] == '1') {
+        if ((std::getenv("STRATA_QKV_FUSE") && std::getenv("STRATA_QKV_FUSE")[0] == '1') ||
+            (std::getenv("STRATA_PASSV_FUSE") && std::getenv("STRATA_PASSV_FUSE")[0] == '1' &&
+             !(std::getenv("STRATA_QKV_FUSE") && std::getenv("STRATA_QKV_FUSE")[0] == '0'))) {
             std::map<std::string, const TensorInfo *> byname;
             for (size_t s = 0; s < model.size(); ++s)
                 for (const auto & ti : model.shard(s).tensors())
@@ -1739,7 +1751,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     L_t & L = im.ly[(size_t) il];
     const Ds41Geometry & G = im.g;
     B b { &im, gc, &G };
-    ggml_cgraph * gf = ggml_new_graph_custom(gc, 8192, false);
+    const size_t graph_cap = (!im.rows_mode && n <= Ds41Dense::kMaxRows) ? 512 : 8192;
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, graph_cap, false);
     const int64_t D = im.D, HC = im.HC, DH = im.DH, NH = im.NH, SWA = im.SWA, RAW = im.RAW;
     const int64_t r = L.ratio;
     const int64_t cap = r ? im.pass_cap[r] : 0;
@@ -2260,19 +2273,30 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // at layer il+1's experts ready a whole layer before they are needed.  A hint only: nothing on the model path reads it.
     if (im.o_la && n <= kLaMaxCols && col0 == 0 && la_next_ok(im, il)) {
         const int nl = il + 1;
-        ggml_tensor * rl2 = ggml_mul_mat(gc, im.BLpred(nl), b.rms_w(xffn, im.BL(nl, "ffn_norm.weight")));
+        ggml_tensor * rl2 = ggml_mul_mat(gc, router_w(gc, im.BLpred(nl), n), b.rms_w(xffn, im.BL(nl, "ffn_norm.weight")));
         ggml_mul_mat_set_prec(rl2, GGML_PREC_F32);
-        ggml_tensor * sc2 = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl2)), im.BL(nl, "exp_probs_b.bias")),
-                                     ggml_reshape_2d(gc, im.ly[(size_t) nl].rbias, im.NE, 1));
-        outs.push_back(ggml_cpy(gc, ggml_argsort_top_k(gc, sc2, 16), b.cols2(im.o_la, 16, n, col0)));
+        ggml_tensor * rb2 = ggml_reshape_2d(gc, im.ly[(size_t) nl].rbias, im.NE, 1);
+        if (route_fuse() && !im.cpu) {
+            outs.push_back(ggml_dsv41_route(gc, rl2, im.BL(nl, "exp_probs_b.bias"), rb2,
+                                            b.cols2(im.o_la, 16, n, col0), nullptr, 16, false, 1.0f));
+        } else {
+            ggml_tensor * sc2 = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl2)), im.BL(nl, "exp_probs_b.bias")), rb2);
+            outs.push_back(ggml_cpy(gc, ggml_argsort_top_k(gc, sc2, 16), b.cols2(im.o_la, 16, n, col0)));
+        }
     }
     if (im.o_la2 && n <= kLaMaxCols && col0 == 0 && la_layer_ok(im, il + 2)) {   // STRATA_LA2: the same guess for il+2
         const int nl = il + 2;
-        ggml_tensor * rl3 = ggml_mul_mat(gc, im.BLpred(nl), b.rms_w(xffn, im.BL(nl, "ffn_norm.weight")));
+        const int w2 = la2_width();
+        ggml_tensor * rl3 = ggml_mul_mat(gc, router_w(gc, im.BLpred(nl), n), b.rms_w(xffn, im.BL(nl, "ffn_norm.weight")));
         ggml_mul_mat_set_prec(rl3, GGML_PREC_F32);
-        ggml_tensor * sc3 = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl3)), im.BL(nl, "exp_probs_b.bias")),
-                                     ggml_reshape_2d(gc, im.ly[(size_t) nl].rbias, im.NE, 1));
-        outs.push_back(ggml_cpy(gc, ggml_argsort_top_k(gc, sc3, la2_width()), b.cols2(im.o_la2, la2_width(), n, col0)));
+        ggml_tensor * rb3 = ggml_reshape_2d(gc, im.ly[(size_t) nl].rbias, im.NE, 1);
+        if (route_fuse() && !im.cpu && w2 <= 32) {
+            outs.push_back(ggml_dsv41_route(gc, rl3, im.BL(nl, "exp_probs_b.bias"), rb3,
+                                            b.cols2(im.o_la2, w2, n, col0), nullptr, w2, false, 1.0f));
+        } else {
+            ggml_tensor * sc3 = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl3)), im.BL(nl, "exp_probs_b.bias")), rb3);
+            outs.push_back(ggml_cpy(gc, ggml_argsort_top_k(gc, sc3, w2), b.cols2(im.o_la2, w2, n, col0)));
+        }
     }
     ggml_tensor * hit_end = nullptr;   // STRATA_GRAPH_CONC & 2: the hits' branch (joined at the graph's end)
 #ifdef DS41_HAVE_SK
@@ -2343,7 +2367,8 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
     L_t & L = im.ly[(size_t) il];
     const Ds41Geometry & G = im.g;
     B b { &im, gc, &G };
-    ggml_cgraph * gf = ggml_new_graph_custom(gc, 8192, false);
+    const size_t graph_cap = (!im.rows_mode && n <= Ds41Dense::kMaxRows) ? 512 : 8192;
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, graph_cap, false);
     const int64_t D = im.D, HC = im.HC, DH = im.DH;
     const int64_t r = L.ratio;
     std::vector<ggml_tensor *> outs, late;   // late: the ring / state write-backs, after every read
@@ -2587,7 +2612,7 @@ static ggml_cgraph * pass_graph(Ds41Dense::Impl & im, const Ds41Dense::Impl::GKe
     auto it = im.mgraphs.find(key);
     if (it != im.mgraphs.end()) return it->second;
     // worst case of one graph: 8192 nodes' tensors + the graph struct
-    const size_t need = ggml_tensor_overhead() * 8192 * 2 + ggml_graph_overhead_custom(8192, false);
+    const size_t need = ggml_tensor_overhead() * 512 * 2 + ggml_graph_overhead_custom(512, false);
     if (!im.gctx_m || ggml_get_mem_size(im.gctx_m) - ggml_used_mem(im.gctx_m) < need) {
         if (im.gctx_m) {
             if (shexp_late_on() && im.backend) ggml_backend_synchronize(im.backend);   // no queued graph still reads it
@@ -3275,7 +3300,9 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
             auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
             const size_t mr = (size_t) Ds41Dense::kMaxRows;
             const size_t o_ids = up(mr * (size_t) D * 4), o_wts = o_ids + up(mr * (size_t) im.NU * 4), o_pred = o_wts + up(mr * (size_t) im.NU * 4);
-            const size_t o_flag = o_pred + up(mr * 16 * 4);
+            const size_t o_la = o_pred + up(mr * 16 * 4);
+            const size_t o_la2 = o_la + up(mr * 16 * 4);
+            const size_t o_flag = o_la2 + up(mr * (size_t) la2_width() * 4);
             im.rb_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), o_flag + 256);
             if (im.rb_buf && ggml_backend_buffer_get_type(im.rb_buf) != ggml_backend_cuda_host_buffer_type()) {
                 ggml_backend_buffer_free(im.rb_buf);   // ggml fell back to a plain CPU buffer: no pinned memory
@@ -3287,6 +3314,8 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
                 im.rb_ids = (int32_t *) (b + o_ids);
                 im.rb_wts = (float *) (b + o_wts);
                 im.rb_pred = (int32_t *) (b + o_pred);
+                im.rb_la = (int32_t *) (b + o_la);
+                im.rb_la2 = (int32_t *) (b + o_la2);
                 im.rb_flag_route = (int32_t *) (b + o_flag);
                 im.rb_flag_pred = (int32_t *) (b + o_flag + 128);
                 *im.rb_flag_route = *im.rb_flag_pred = 0;
@@ -4212,12 +4241,18 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
             if (im.rb_hook) { if (!rb_wait(im, im.rb_flag_route)) return false; }
             else ggml_backend_event_synchronize(im.ev_route);
         } else if (a == il && an > 1 && n == an && !im.rows_mode) {
+            const bool a_la = im.ahead_la_ok, a_la2 = im.ahead_la2_ok;
+            im.ahead_la_ok = im.ahead_la2_ok = false;
             if (ash) {
                 im.tail_pending = true;
                 ggml_backend_event_synchronize(im.ev_route);
             } else {
                 ggml_backend_synchronize(im.backend);
             }
+            im.la_ok = a_la;
+            if (a_la) std::memcpy(im.host_la.data(), im.rb_la, (size_t) (16 * n) * 4);
+            im.la2_ok = a_la2;
+            if (a_la2) std::memcpy(im.host_la2.data(), im.rb_la2, (size_t) (la2_width() * n) * 4);
             std::memcpy(ids, im.rb_ids, (size_t) (im.NU * n) * 4);
             std::memcpy(wts, im.rb_wts, (size_t) (im.NU * n) * 4);
             *fn_host = im.rb_fn;
@@ -4287,9 +4322,11 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
         ggml_backend_tensor_get_async(im.backend, im.o_wts, h_wts, 0, (size_t) (im.NU * n) * 4);
     }
     im.la_ok = im.o_la && n <= kLaMaxCols && la_next_ok(im, il);
-    if (im.la_ok) ggml_backend_tensor_get_async(im.backend, im.o_la, im.host_la.data(), 0, (size_t) (16 * n) * 4);
+    const bool pin_la = pin && im.rb_la != nullptr;
+    if (im.la_ok) ggml_backend_tensor_get_async(im.backend, im.o_la, pin_la ? im.rb_la : im.host_la.data(), 0, (size_t) (16 * n) * 4);
     im.la2_ok = im.o_la2 && n <= kLaMaxCols && la_layer_ok(im, il + 2);
-    if (im.la2_ok) ggml_backend_tensor_get_async(im.backend, im.o_la2, im.host_la2.data(), 0, (size_t) (la2_width() * n) * 4);
+    const bool pin_la2 = pin && im.rb_la2 != nullptr;
+    if (im.la2_ok) ggml_backend_tensor_get_async(im.backend, im.o_la2, pin_la2 ? im.rb_la2 : im.host_la2.data(), 0, (size_t) (la2_width() * n) * 4);
     if (im.o_xids) {
         ggml_backend_tensor_get_async(im.backend, im.o_xids, im.host_xids.data(), 0, (size_t) (im.NU * n) * 4);
         ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data(), 0, (size_t) (im.NU * n) * 4);
@@ -4302,7 +4339,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
         else if (!attn_tail_queue(im, il)) return false;
         if (hooked) { if (!rb_wait(im, im.rb_flag_route)) return false; }
         else ggml_backend_event_synchronize(im.ev_route);
-    } else if (late && pin && passv_ahead && !im.rows_mode && mcached && !im.la_ok && !im.la2_ok) {
+    } else if (late && pin && passv_ahead && !im.rows_mode && mcached && (!im.la_ok || pin_la) && (!im.la2_ok || pin_la2)) {
         if (!route_event(im)) return false;
         ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1, im.lp_key(il) }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
         if (!im.compute(gs, true, true)) return false;
@@ -4315,6 +4352,8 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
             if (!im.compute(gs, true, true)) return false;
         }
     }
+    if (im.la_ok && pin_la) std::memcpy(im.host_la.data(), im.rb_la, (size_t) (16 * n) * 4);
+    if (im.la2_ok && pin_la2) std::memcpy(im.host_la2.data(), im.rb_la2, (size_t) (la2_width() * n) * 4);
     if (im.o_xids) meter_add(im, 0, n);
     std::memcpy(ids, h_ids, (size_t) (im.NU * n) * 4);
     std::memcpy(wts, h_wts, (size_t) (im.NU * n) * 4);
@@ -4451,7 +4490,7 @@ bool Ds41Dense::finish_predict_attn_multi(int il, const float * routed_sum, int 
     const int64_t n = im.n;
     static const bool passv_ahead = env_on("STRATA_PASSV_AHEAD", false);
     if (!passv_ahead || im.ahead_il >= 0 || im.cpu || im.rows_mode || !dense_async() || !im.rb_fn || !im.rb_pred ||
-        im.o_xids || im.o_la || im.o_la2 || !pass_graphs_on(n) || n <= 1 || n > Ds41Dense::kMaxRows ||
+        im.o_xids || (im.o_la && !im.rb_la) || (im.o_la2 && !im.rb_la2) || !pass_graphs_on(n) || n <= 1 || n > Ds41Dense::kMaxRows ||
         next_il < 0 || next_il >= (int) im.ly.size()) {
         return finish_predict_multi(il, routed_sum, next_il, top_ids);
     }
@@ -4478,6 +4517,10 @@ bool Ds41Dense::finish_predict_attn_multi(int il, const float * routed_sum, int 
     ggml_backend_tensor_get_async(im.backend, im.o_fn, im.rb_fn, 0, (size_t) (im.D * n) * 4);
     ggml_backend_tensor_get_async(im.backend, im.o_ids, im.rb_ids, 0, (size_t) (im.NU * n) * 4);
     ggml_backend_tensor_get_async(im.backend, im.o_wts, im.rb_wts, 0, (size_t) (im.NU * n) * 4);
+    im.ahead_la_ok = im.o_la && n <= kLaMaxCols && la_next_ok(im, next_il);
+    if (im.ahead_la_ok) ggml_backend_tensor_get_async(im.backend, im.o_la, im.rb_la, 0, (size_t) (16 * n) * 4);
+    im.ahead_la2_ok = im.o_la2 && n <= kLaMaxCols && la_layer_ok(im, next_il + 2);
+    if (im.ahead_la2_ok) ggml_backend_tensor_get_async(im.backend, im.o_la2, im.rb_la2, 0, (size_t) (la2_width() * n) * 4);
     if (late) {
         if (!route_event(im)) return false;
         if (!im.compute(gs->second, true, true)) return false;
@@ -4631,13 +4674,55 @@ bool Ds41Dense::logits(int row0, int nrows, float * out) {
     if (!owns_head()) { p_->err = "logits on a stage without the head"; return false; }
     Impl & im = *p_;
     if (row0 < 0 || nrows < 1 || row0 + nrows > im.n) { im.err = "bad logits rows"; return false; }
+    const size_t bytes = (size_t) nrows * (size_t) im.g.vocab * 4;
+    if (row0 == 0 && nrows <= Ds41Dense::kMaxRows && !im.cpu && !im.rows_mode) {
+        const Impl::GKey key { -1, 4, 0, nrows };
+        auto it = im.graphs.find(key);
+        if (it == im.graphs.end()) {
+            if (!im.gctx_room()) im.reset_graphs();
+            it = im.graphs.find(key);
+            if (it == im.graphs.end()) {
+                ggml_tensor * lg = nullptr;
+                ggml_cgraph * gf = build_head(im, im.gctx, 0, nrows, &lg);
+                it = im.graphs.emplace(key, gf).first;
+                im.logits_out[nrows] = lg;
+            }
+        }
+        ggml_tensor * lg = im.logits_out[nrows];
+        const bool async = dense_async();
+        if (!im.compute(it->second, true, async)) return false;
+        if (async) {
+            if (!im.rb_logits_buf && pin_rb()) {
+                const size_t cap = (size_t) Ds41Dense::kMaxRows * (size_t) im.g.vocab * 4;
+                im.rb_logits_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), cap);
+                if (im.rb_logits_buf && ggml_backend_buffer_get_type(im.rb_logits_buf) == ggml_backend_cuda_host_buffer_type()) {
+                    im.rb_logits = (float *) ggml_backend_buffer_get_base(im.rb_logits_buf);
+                    im.rb_logits_bytes = cap;
+                } else if (im.rb_logits_buf) {
+                    ggml_backend_buffer_free(im.rb_logits_buf);
+                    im.rb_logits_buf = nullptr;
+                }
+            }
+            if (im.rb_logits && bytes <= im.rb_logits_bytes) {
+                ggml_backend_tensor_get_async(im.backend, lg, im.rb_logits, 0, bytes);
+                ggml_backend_synchronize(im.backend);
+                std::memcpy(out, im.rb_logits, bytes);
+            } else {
+                ggml_backend_tensor_get_async(im.backend, lg, out, 0, bytes);
+                ggml_backend_synchronize(im.backend);
+            }
+        } else {
+            ggml_backend_tensor_get(lg, out, 0, bytes);
+        }
+        return true;
+    }
     std::vector<uint8_t> meta(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
     ggml_init_params p = { meta.size(), meta.data(), true };
     ggml_context * gc = ggml_init(p);
     ggml_tensor * lg = nullptr;
     ggml_cgraph * gf = build_head(im, gc, row0, nrows, &lg);
     const bool ok = im.compute(gf, false);
-    if (ok) ggml_backend_tensor_get(lg, out, 0, (size_t) nrows * (size_t) im.g.vocab * 4);
+    if (ok) ggml_backend_tensor_get(lg, out, 0, bytes);
     ggml_free(gc);
     return ok;
 }

@@ -70,12 +70,20 @@ inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K*
 
 template <int TY> STRATA_ROWS_FN
 void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const block_q8_K* y, float* ff,
-                 int r0, int r1) {
+                 int r0, int r1, float lim) {
     for (int r = r0; r < r1; ++r) {
-        const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, n / QK_K, y);
-        const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, n / QK_K, y);
+        float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, n / QK_K, y);
+        float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, n / QK_K, y);
+        g = std::min(g, lim);
+        u = std::min(std::max(u, -lim), lim);
         ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
+}
+
+template <int TY> STRATA_ROWS_FN
+void dot_ggml_one(const uint8_t* w, size_t row_bytes, int n, const block_q8_K* y, float* out, int r0, int r1) {
+    for (int r = r0; r < r1; ++r)
+        out[r] = row_dot_ggml_one<TY>(w + (size_t) r * row_bytes, n / QK_K, y);
 }
 
 #ifndef STRATA_ROW_DOT_HALF
@@ -673,6 +681,86 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
         default: for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
             iq4nl_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
+        }
+    }
+}
+
+template <int NT> STRATA_ROWS_FN
+void mxfp4_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
+                int r0, int r1, float scale) {
+    const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const int nb = n / QK_MXFP4;
+    const int pf = prefetch_distance();
+    constexpr int kMaxNb = 512;
+    float dy_buf[NT * kMaxNb];
+    const bool cached_dy = nb <= kMaxNb;
+    if (cached_dy) {
+        for (int t = 0; t < NT; ++t)
+            for (int ib = 0; ib < nb; ++ib)
+                dy_buf[(size_t) t * nb + ib] = h2f(y[t][ib].d);
+    }
+    for (int r = r0; r < r1; ++r) {
+        const block_mxfp4* x = (const block_mxfp4*) (w + (size_t) r * row_bytes);
+        __m256 acc0[NT], acc1[NT];
+        for (int t = 0; t < NT; ++t) {
+            acc0[t] = _mm256_setzero_ps();
+            acc1[t] = _mm256_setzero_ps();
+        }
+        int ib = 0;
+        for (; ib + 1 < nb; ib += 2) {
+            rows_ahead((const uint8_t*) (x + ib), pf);
+            const __m128i b0 = _mm_loadu_si128((const __m128i*) x[ib].qs);
+            const __m128i b1 = _mm_loadu_si128((const __m128i*) x[ib + 1].qs);
+            const __m256i q0 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(b0, m4b))),
+                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(b0, 4), m4b)), 1);
+            const __m256i q1 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(b1, m4b))),
+                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(b1, 4), m4b)), 1);
+            const __m256i a0 = _mm256_sign_epi8(q0, q0);
+            const __m256i a1 = _mm256_sign_epi8(q1, q1);
+            const float d0 = kE8m0Half.v[x[ib].e];
+            const float d1 = kE8m0Half.v[x[ib + 1].e];
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_0* yt = y[t];
+                const __m256i y0 = _mm256_loadu_si256((const __m256i*) yt[ib].qs);
+                const __m256i y1 = _mm256_loadu_si256((const __m256i*) yt[ib + 1].qs);
+                const __m256i p0 = dot4u(a0, _mm256_sign_epi8(y0, q0));
+                const __m256i p1 = dot4u(a1, _mm256_sign_epi8(y1, q1));
+                const float dy0 = cached_dy ? dy_buf[(size_t) t * nb + ib] : h2f(yt[ib].d);
+                const float dy1 = cached_dy ? dy_buf[(size_t) t * nb + ib + 1] : h2f(yt[ib + 1].d);
+                acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dy0 * d0), _mm256_cvtepi32_ps(p0), acc0[t]);
+                acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dy1 * d1), _mm256_cvtepi32_ps(p1), acc1[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            float s = ggml_hsum8(_mm256_add_ps(acc0[t], acc1[t]));
+            if (ib < nb) {
+                const block_q8_0& bt = y[t][ib];
+                int sumi0 = 0, sumi1 = 0;
+                for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+                    sumi0 += kvalues_mxfp4[x[ib].qs[j] & 0x0f] * bt.qs[j];
+                    sumi1 += kvalues_mxfp4[x[ib].qs[j] >> 4] * bt.qs[j + QK_MXFP4 / 2];
+                }
+                const float dy = cached_dy ? dy_buf[(size_t) t * nb + ib] : h2f(bt.d);
+                s += (dy * kE8m0Half.v[x[ib].e]) * (float) (sumi0 + sumi1);
+            }
+            out[t][r] = s * scale;
+        }
+    }
+}
+
+STRATA_ROWS_FN void mxfp4_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+                             float* const* out, int r0, int r1, float scale) {
+    switch (nt) {
+        case 1: mxfp4_rows<1>(w, row_bytes, n, y, out, r0, r1, scale); break;
+        case 2: mxfp4_rows<2>(w, row_bytes, n, y, out, r0, r1, scale); break;
+        case 3: mxfp4_rows<3>(w, row_bytes, n, y, out, r0, r1, scale); break;
+        case 4: mxfp4_rows<4>(w, row_bytes, n, y, out, r0, r1, scale); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            mxfp4_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1, scale);
         }
     }
 }

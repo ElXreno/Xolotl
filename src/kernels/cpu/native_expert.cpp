@@ -558,16 +558,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // run with STRATA_FORCE_AVX2=1 runs its AVX-512 one, and both round differently (#2215's guard).
     static const bool exact_one = [] {
         const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1");
-        return v && v[0] == '1' && v[1] == 0 && ggml_cpu_has_avx2() && !ggml_cpu_has_avx512();
+        const bool on = v ? (v[0] == '1' && v[1] == 0) : cpu_avxvnni_ok();
+        return on && ggml_cpu_has_avx2() && !ggml_cpu_has_avx512();
     }();
-    // only where ggml's dot runs today (below the #152 multi-token rule): with STRATA_IQ_MT_MIN=1 a lone token keeps the
-    // multi-token kernel, so a token's rows still do not depend on how many tokens share its expert
     if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() &&
-        f.up_type < 0 && std::isinf(f.swiglu_limit) &&   // xolotl: one type, no DeepSeek-V4 clamp (these rows have none)
+        f.up_type < 0 && f.tail_off == 0 &&
         (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
-        static std::once_flag announced;
-        std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=STRATA_CPU_IQ_ALL_EXACT1 active=1\n"); });
-        iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
+        iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1, f.swiglu_limit);
         return;
     }
     // 0.2.5 (AVX-512 CPUs where a gather is cheap: Intel Sapphire Rapids and later): ONE token of an IQ3_XXS / IQ3_S expert on the
@@ -795,11 +792,27 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // (IQ2_XXS gate/up, IQ2_S / IQ3_XXS down), kq_cpu_bench 8 threads, 4 tokens an expert: 4.47 -> 3.15 ms an expert.  The
     // gate/up rule: the AVX-2 kernel on a CPU without AVX-512 (whose rows keep ggml's), from mt_min tokens (#152), Default
     // arithmetic.  IQ4_XS (23) stays on its own branch above/below as before.  STRATA_NO_IQ_DOWN_MT=1 = ggml's dot.
+    static const bool exact_one_d = [] {
+        const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1");
+        const bool on = v ? (v[0] == '1' && v[1] == 0) : cpu_avxvnni_ok();
+        return on && ggml_cpu_has_avx2() && !ggml_cpu_has_avx512();
+    }();
     static const bool iq_down = cpu_avx2_ok() && !cpu_avx512_ok() && std::getenv("STRATA_NO_IQ256") == nullptr &&
                                 std::getenv("STRATA_NO_IQ_DOWN_MT") == nullptr;
+    if (iq_down && exact_one_d && nt == 1 && nt < mt_min && f.tail_off == 0 &&
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22 || f.d_type == 23)) {
+        iq256_rows_exact_one(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq[0], out[0], r0, r1);
+        return;
+    }
     if (iq_down && Arithmetic == NativeArithmetic::Default && nt >= mt_min && f.tail_off == 0 &&
-        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22)) {
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22 || f.d_type == 23)) {
         iq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+    static const bool mxfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_MXFP4_256") == nullptr;
+    if (mxfp4_256 && f.d_type == 39 && f.tail_off == 0 &&
+        (Arithmetic == NativeArithmetic::Default || (ggml_cpu_has_avx2() && ggml_cpu_has_fma()))) {
+        mxfp4_256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, 1.0f);
         return;
     }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&

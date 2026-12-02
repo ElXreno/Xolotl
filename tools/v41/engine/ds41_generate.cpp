@@ -926,6 +926,7 @@ int main(int argc, char ** argv) {
                      "--prompt-cache 0");
     for (int st = 0; st < pipe.n_stages(); ++st) {
         pipe.dense(st).set_oom_hook([st, &pipe]() { return pipe.tier(st).release_prestage(); });
+        pipe.tier(st).set_dense_stream(pipe.dense(st).cuda_stream());
         std::fprintf(stderr, "ds41: stage %d layers [%lld,%lld) CUDA device %d\n", st, (long long) pipe.layer_lo(st),
                      (long long) pipe.layer_hi(st), pipe.stages[(size_t) st].cuda_device);
     }
@@ -1782,6 +1783,8 @@ int main(int argc, char ** argv) {
             sc.sidecar = dsp_path;
             sc.main_gguf = a.model;
             sc.max_append = 16;
+            const int sd = std::getenv("STRATA_DSPARK_DEPTH") ? std::atoi(std::getenv("STRATA_DSPARK_DEPTH")) : 4;
+            if (sd > 0 && sd < sc.block) sc.out_block = sd;
             if (!std::getenv("STRATA_DSPARK_OWN_HEAD")) sc.shared_head = dense.weight("output.weight");   // -0.7 GB
 #ifdef STRATA_ENABLE_CUDA
             if (pipe.head_offload()) cudaSetDevice(pipe.head->cuda_device);
