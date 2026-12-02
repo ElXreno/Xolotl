@@ -3659,7 +3659,7 @@ class Vision:
         inventory = []
         for name in sorted(files):
             stat = Path(name).stat()
-            inventory.append((name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            inventory.append((name, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
         effective = {k: v for k, v in (env or os.environ).items()
                      if (k.startswith(("STRATA_", "XOLOTL_", "CUDA_", "HIP_", "GGML_", "ROCR_", "OMP_", "MKL_", "OPENBLAS_"))
                          or k in ("LD_LIBRARY_PATH", "PATH", "NVIDIA_TF32_OVERRIDE", "CUBLAS_WORKSPACE_CONFIG"))
