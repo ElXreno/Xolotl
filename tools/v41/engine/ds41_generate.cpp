@@ -3897,15 +3897,12 @@ int main(int argc, char ** argv) {
                 if (!kept) {
                     for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_cache();
                     cache_open = false;
+                }
+            }
+            if (!by_step && defer_vram && dh >= 2) {
 #if defined(DS41_HAVE_DSPARK)
-                    // STRATA_SERVE_DSPARK_EVICT=N (s6, opt-in until measured; 0 = off): a batch of >= N new tokens also
-                    // frees DSpark's ~2.9 GB of weights for its duration - the prompt batch is sized from free VRAM
-                    // (s6: 8731 columns before DSpark loads, 5434 after), so a long prompt takes fewer expert sweeps.
-                    // open_cache() re-creates it for the tail (~1-4 s); the window is re-seeded by the tail as always.
+                if (!kept) {
                     static const int dsp_evict = std::getenv("STRATA_SERVE_DSPARK_EVICT") ? std::atoi(std::getenv("STRATA_SERVE_DSPARK_EVICT")) : 0;
-                    // ... but only when the batch would NOT already take the whole turn in one sweep with DSpark loaded
-                    // (the width line below, on the VRAM free now): a 6.4K V4 prompt fits 7165 columns either way, and
-                    // the eviction then only cost the 2.5 s reload.  STRATA_SERVE_DSPARK_EVICT_FIT=0: always evict.
                     static const bool evict_fit = !(std::getenv("STRATA_SERVE_DSPARK_EVICT_FIT") && std::atoi(std::getenv("STRATA_SERVE_DSPARK_EVICT_FIT")) == 0);
                     auto one_sweep_now = [&]() -> bool {
                         if (!evict_fit || mc.cpu_only || PB <= 1) return false;
@@ -3933,8 +3930,8 @@ int main(int argc, char ** argv) {
                         dsp.reset();
                         std::fprintf(stderr, "serve: DSpark weights freed for a %d-token batch\n", dh);
                     }
-#endif
                 }
+#endif
                 bias_now = a.bias_prompt > 0;
                 apply_bias();
             }
