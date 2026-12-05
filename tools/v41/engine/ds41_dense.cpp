@@ -536,6 +536,25 @@ struct Ds41Dense::Impl {
             tail_pending = false;
         }
     }
+    void drop_engram_batch() {
+        if (eng_batch) {
+            std::string ignore;
+            engram.wait(eng_batch, ignore);
+            eng_batch.reset();
+        }
+    }
+    void drop_engram() {
+        drop_engram_batch();
+        if (eng_ahead) {
+            std::string ignore;
+            engram.wait(eng_ahead, ignore);
+            eng_ahead.reset();
+            eng_ahead_pos0 = -1;
+            eng_ahead_n = 0;
+            eng_ahead_slot = -1;
+        }
+        eng_next_tids.clear();
+    }
     bool upload_inputs(const int * tids, int n, int pos0, bool pack = false);
 };
 
@@ -2610,6 +2629,8 @@ bool Ds41Dense::set_columns(int nc) {
     Impl & im = *p_;
     const int64_t want = std::max<int64_t>(im.S, std::min<int64_t>(nc, im.NCmax));
     if (want == im.NC) return true;
+    if (want < im.NC) im.drop_engram();
+    else im.drop_engram_batch();
     ggml_backend_synchronize(im.backend);
     // every cached graph holds views of the old columns (their addresses are fixed at the first allocation), and the
     // allocators remember graphs by address - all of it goes, and is rebuilt lazily for the new tensors
@@ -3163,6 +3184,7 @@ void Ds41Dense::reset_span_width() { p_->span_max = 0; }
 
 void Ds41Dense::release_pass() {
     Impl & im = *p_;
+    im.drop_engram();
     if (!im.allo_pass.a) return;
     ggml_gallocr_free(im.allo_pass.a);
     im.allo_pass.a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
@@ -3460,7 +3482,7 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
     // moved to the state tensor - by the first Engram layer's span (engram_ready), so the disk read overlaps the
     // embeddings upload, the init graph and the layers below it.  A tiny batch (decode) still runs on the caller.
     if (im.engram.enabled()) {
-        if (!engram_ready(im)) return false;    // flush a still-pending batch from a previous pass first
+        im.drop_engram_batch();
         bool ahead_hit = false;                 // STRATA_DS41_ENGRAM_AHEAD: this pass's reads already running
         if (!engram_ahead_take(im, pos0, n, ahead_hit)) return false;
         for (int t = 0; t < n; ++t) {
@@ -3623,7 +3645,7 @@ bool Ds41Dense::Impl::upload_rows(const Ds41Dense::Row * rows, int n) {
         if (r == 1) ggml_backend_tensor_set(im.i_lastblk, lb.data(), 0, (size_t) n * 4);
     }
     if (im.engram.enabled()) {   // each row hashes its own slot's history (written here first, as a solo pass does)
-        if (!engram_ready(im)) return false;
+        im.drop_engram_batch();
         im.rows_slot.resize((size_t) n);
         im.rows_pos.resize((size_t) n);
         for (int t = 0; t < n; ++t) {
