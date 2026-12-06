@@ -378,6 +378,9 @@ public:
     bool loop_anchor();          ///< after finish(core_lo - 1): keep the hc state and its pre-mix as the anchor
     bool loop_next(int p);       ///< after pass p-1's finish(core_hi - 1): entry -> hc state, anchor pre-mix, pass p
     bool loop_coda();            ///< after the last pass: LoopCD (omega != 0), back to pass 0's rings
+    bool loop_anchor_span(int col0, int n);
+    bool loop_next_span(int p, int col0, int n);
+    bool loop_coda_span(int col0, int n);
     /// The x state after begin (+ the Engram add of the layer `il`, when il is an Engram layer) - gate tap.
     const std::string & last_error() const;
     /// A loaded weight on the backend (nullptr if absent) - for sharing the trunk head with the DSpark draft stack.

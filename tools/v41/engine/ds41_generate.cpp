@@ -207,6 +207,26 @@ static bool ds41_layer_walk(Ds41Dense & d, Ds41MoeTier & t, int n_layer, F layer
     return true;
 }
 
+template <class F>
+static bool ds41_layer_walk_span(Ds41Dense & d, Ds41MoeTier & t, int n_layer, int col0, int n, F layer, std::string & ferr) {
+    if (!d.loop_on()) {
+        for (int l = 0; l < n_layer; ++l) if (!layer(l)) return false;
+        return true;
+    }
+    const int lo = d.loop_core_lo(), hi = d.loop_core_hi(), T = d.loop_passes();
+    for (int l = 0; l < lo; ++l) if (!layer(l)) return false;
+    if (!d.loop_anchor_span(col0, n)) { ferr = d.last_error(); return false; }
+    for (int p = 0; p < T; ++p) {
+        if (p > 0 && !d.loop_next_span(p, col0, n)) { ferr = d.last_error(); return false; }
+        if (p + 1 < T) t.set_next_layer(hi - 1, lo);
+        else t.set_next_layer(-1, -1);
+        for (int l = lo; l < hi; ++l) if (!layer(l)) { t.set_next_layer(-1, -1); return false; }
+    }
+    if (!d.loop_coda_span(col0, n)) { ferr = d.last_error(); return false; }
+    for (int l = hi; l < n_layer; ++l) if (!layer(l)) return false;
+    return true;
+}
+
 static bool read_sve1(const std::string & path, std::vector<std::vector<float>> & rows, std::vector<int64_t> & counts,
                       int64_t n_embd, int64_t max_rows, std::string & err) {
     std::ifstream f(path, std::ios::binary);
@@ -637,13 +657,6 @@ int main(int argc, char ** argv) {
     dc.ctx_max = ctx;
     // the layer-major batch B: --prompt-batch, capped to the prompt length for a one-shot run (the state tensors hold
     // B columns, so a short prompt must not pay for the flag's full size; --serve sizes for the largest request)
-    if (!a.loop_adapter.empty()) {   // --loop-adapter: prompts on the chunk path (the layer-major walk is not looped)
-        if (a.prompt_batch > 0 || a.prefill_chunk <= 0)
-            std::fprintf(stderr, "loop: --loop-adapter runs prompts on the chunk path (--prompt-batch 0, --prefill-chunk %d)\n",
-                         a.prefill_chunk > 0 ? a.prefill_chunk : 512);
-        a.prompt_batch = 0;
-        if (a.prefill_chunk <= 0) a.prefill_chunk = 512;
-    }
     const int PB = a.prompt_batch > 0 ? (a.serve ? a.prompt_batch : (int) std::min<int64_t>(a.prompt_batch, (int64_t) prompt.size())) : 0;
     // the dense sub-batch size S: --prefill-chunk, or 512 with a layer-major prompt batch and no chunk size given
     const int S = a.prefill_chunk > 0 ? a.prefill_chunk : (a.prompt_batch > 0 ? 512 : 1);
@@ -913,10 +926,13 @@ int main(int argc, char ** argv) {
     const int n_layer = (int) G.n_layer, n_embd = (int) G.n_embd, top_k = (int) G.n_used, nv = (int) G.vocab;
     int CL = 0;
     for (int64_t s : G.kv_sources) CL = std::max<int>(CL, (int) s);
-    const int64_t reach = (int64_t) G.n_swa * (int64_t) (n_layer - CL);
+    const int loop_extra = pipe.dense(0).loop_on()
+        ? (pipe.dense(0).loop_passes() - 1) * (pipe.dense(0).loop_core_hi() - pipe.dense(0).loop_core_lo())
+        : 0;
+    const int64_t reach = (int64_t) G.n_swa * (int64_t) (n_layer - CL + loop_extra);
     if (enc_skip && ER < reach) {
         std::fprintf(stderr, "note: --enc-replay %lld < the window reach %lld (swa %lld x %d layers past %d); raised\n",
-                     (long long) ER, (long long) reach, (long long) G.n_swa, n_layer - CL, CL);
+                     (long long) ER, (long long) reach, (long long) G.n_swa, n_layer - CL + loop_extra, CL);
         ER = reach;
     }
     if (enc_skip) std::fprintf(stderr, "enc-skip: cut at layer %d (last kv source), replay window %lld (reach %lld)\n", CL, (long long) ER, (long long) reach);
@@ -2083,7 +2099,7 @@ int main(int argc, char ** argv) {
                 Ds41Dense * cur_dense = &pipe.dense(0);
                 Ds41MoeTier * cur_tier = &pipe.tier(0);
                 int cur_st = 0;
-                for (int l = 0; l < n_layer; ++l) {
+                auto batch_layer = [&](int l) -> bool {
                     if (stop_prefill()) return false;
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
@@ -2104,6 +2120,7 @@ int main(int argc, char ** argv) {
                             if (!cur_dense->attn_router_span_kv(l, s, sn)) { ferr = cur_dense->last_error(); return false; }
                         }
                     }
+                    if (d0 >= B) return true;
                     for (int s = d0; s < B; s += SB) {   // sub-batches in order: the layer's KV state advances as today
                         const int sn = std::min(SB, B - s);
                         if (!cur_dense->attn_router_span(l, s, sn)) { ferr = cur_dense->last_error(); return false; }
@@ -2155,7 +2172,9 @@ int main(int argc, char ** argv) {
                             }
                         }
                     }
-                }
+                    return true;
+                };
+                if (!ds41_layer_walk_span(pipe.dense(0), pipe.tier(0), n_layer, cut, B - cut, batch_layer, ferr)) return false;
                 fd_dense += now_ms() - t0;
                 const double tl = now_ms();
                 if (all_logits) {   // every row, one sub-batch at a time (a B-wide head would need a ~2 GiB buffer)
@@ -3844,8 +3863,9 @@ int main(int argc, char ** argv) {
                     static const double keep_short = std::getenv("STRATA_SERVE_KEEP_SHORT_MIB") ? std::atof(std::getenv("STRATA_SERVE_KEEP_SHORT_MIB")) : 0.0;
                     const int graph_n = std::min(dh, SB);
                     const double g_need_k = pb_graph ? (double) dense.span_graph_bytes(total, graph_n) : 0.0;
-                    const double need = (keep_tight ? (tight_base_bytes(dh, g_need_k) + 0.60 * 1048576.0 * (double) std::min(dh, PB))
-                                                    : (4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) std::min(dh, PB))) +
+                    const double loop_mib = dense.loop_on() ? 0.16 : 0.0;
+                    const double need = (keep_tight ? (tight_base_bytes(dh, g_need_k) + (0.60 + loop_mib) * 1048576.0 * (double) std::min(dh, PB))
+                                                    : (4.3 * 1073741824.0 + (0.95 + loop_mib) * 1048576.0 * (double) std::min(dh, PB))) +
                                         a.vram_margin_gib * 1073741824.0 - keep_short * 1048576.0;
                     // STRATA_SERVE_KEEP_FIXED=1 (opt-in): the borrow follows from the batch alone - the width's need below
                     // (both terms + one segment) less the margin, plus STRATA_SERVE_KEEP_PAD_GIB (default 1.5) for what
@@ -3859,9 +3879,9 @@ int main(int argc, char ** argv) {
                     if (keep_fixed) {
                         const double g_need = g_need_k;
                         give = 64.0 * 1048576.0 + keep_pad * 1073741824.0 +
-                               (keep_tight ? (tight_base_bytes(dh, g_need) + 0.60 * 1048576.0 * (double) dh)
-                                           : std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
-                                                      2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need));
+                               (keep_tight ? (tight_base_bytes(dh, g_need) + (0.60 + loop_mib) * 1048576.0 * (double) dh)
+                                           : std::max(4.3 * 1073741824.0 + (0.95 + loop_mib) * 1048576.0 * (double) dh,
+                                                      2.5 * 1073741824.0 + (0.78 + loop_mib) * 1048576.0 * (double) dh + g_need));
                     }
                     std::string kerr;
                     int64_t g = 0; bool shrink_ok = true;
@@ -4108,8 +4128,9 @@ int main(int argc, char ** argv) {
                 // the calibrated constants.
                 const bool tight_cols = keep_tight && kept;
                 const bool wide_cols = wide && !kept;
-                const double mib_line = tight_cols ? 0.60 : wide_cols ? 0.44 : 0.95;
-                const double mib_g = tight_cols ? 0.60 : wide_cols ? 0.38 : 0.78;
+                const double loop_mib = dense.loop_on() ? 0.16 : 0.0;
+                const double mib_line = (tight_cols ? 0.60 : wide_cols ? 0.44 : 0.95) + loop_mib;
+                const double mib_g = (tight_cols ? 0.60 : wide_cols ? 0.38 : 0.78) + loop_mib;
                 const double gib_g = wide_cols ? 4.3 : 2.5;
                 auto fit_cap = [&](size_t fb) {
                     if (tight_cols) {
