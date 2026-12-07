@@ -1083,6 +1083,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
+    pt = (req.get("chat_template_kwargs") or {}).get("preserve_thinking")
+    if isinstance(pt, bool):
+        kwargs["preserve_thinking"] = pt
     if cache_marker:
         kwargs[CACHE_MARK_KEY] = cache_marker
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs

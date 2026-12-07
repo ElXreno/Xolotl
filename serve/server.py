@@ -897,13 +897,21 @@ def conversation_slots(engine) -> int | None:
     """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
     before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
     args = engine.spawn[1] if hasattr(engine, "spawn") else []
-    if "--conversation-cache-slots" in args[:-1]:
-        try:
-            return int(args[args.index("--conversation-cache-slots") + 1])
-        except ValueError:
-            pass
+    for flag in ("--conversation-cache-slots", "--conv-slots"):
+        if flag in args[:-1]:
+            try:
+                return int(args[args.index(flag) + 1])
+            except ValueError:
+                pass
     slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
-    return slots if isinstance(slots, int) else None
+    if isinstance(slots, int):
+        return slots
+    if hasattr(engine, "spawn") and engine.spawn:
+        joined = " ".join(str(x) for x in [engine.spawn[0], *args])
+        if "ds41" in joined and "--no-conv-cache" not in args:
+            if not ("--conv-cache" in args[:-1] and str(args[args.index("--conv-cache") + 1]) == "0"):
+                return 64
+    return None
 
 
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
@@ -10020,10 +10028,19 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
+            keep_tool_prefix = str(self.headers.get("X-Strata-Keep-Tool-Prefix", "")).strip().lower() in ("1", "true", "yes")
+            disable_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            if disable_tools and not keep_tool_prefix:
                 tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+            force = svc.force_text(forced_call(req.get("tool_choice"), None if disable_tools else tools))
             req = {k: v for k, v in req.items() if not k.startswith("_grammar")}
+            if disable_tools and keep_tool_prefix and tools:
+                marker = "<｜DSML｜ calls>" if svc.family == "deepseek41" else "<tool_call>"
+                cur_stop = req.get("stop")
+                stops = [cur_stop] if isinstance(cur_stop, str) else (list(cur_stop) if isinstance(cur_stop, list) else [])
+                if marker not in stops and len(stops) < OPENAI_MAX_STOP:
+                    stops.append(marker)
+                    req["stop"] = stops
             grammar, fmt = normalize_request(req)
             messages, validator = prepare_format(fmt, messages)
             if (validator is not None or grammar is not None) and (tools or req.get("strata_mcp")):
@@ -10056,7 +10073,7 @@ def make_handler(svc: Service):
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = not disable_tools and req.get("strata_mcp") is True and svc.mcp is not None
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -10076,7 +10093,7 @@ def make_handler(svc: Service):
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            chunks = openai_chunks(svc, req, ids, thinking, None if disable_tools else tools, max_new, cancel, run=run, force=force)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -10307,19 +10324,30 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = callable_tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))        # "any" / {"type": "tool", "name": N}
-            max_new = max_req = int(req.get("max_tokens") or 0)        # 0/-1: the rest of the context
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            keep_tool_prefix = str(self.headers.get("X-Strata-Keep-Tool-Prefix", "")).strip().lower() in ("1", "true", "yes")
+            disable_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            if disable_tools:
+                callable_tools = None
+                if not keep_tool_prefix:
+                    tools = None
+                elif tools:
+                    marker = "<｜DSML｜ calls>" if svc.family == "deepseek41" else "<tool_call>"
+                    cur_stop = req.get("stop_sequences")
+                    stops = list(cur_stop) if isinstance(cur_stop, list) else []
+                    if marker not in stops:
+                        stops.append(marker)
+                        req = dict(req, stop_sequences=stops)
+            force = svc.force_text(forced_call(req.get("tool_choice"), callable_tools))
+            max_new = max_req = int(req.get("max_tokens") or 0)
+            svc.reasoning_budget(req)
+            stop_strings(req)
+            check_request_sampling(req)
             cancel = threading.Event()
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            self._watch_client(cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             specs = {t["name"]: t for t in req.get("tools") or [] if websearch.is_server_tool(t)} \
-                if svc.web_search and tools else {}
+                if svc.web_search and callable_tools else {}
             run = run_with_web_search(svc, specs, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                       force, callable_tools, deferred) if specs else None
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force, run=run,

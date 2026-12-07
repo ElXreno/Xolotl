@@ -223,6 +223,93 @@ class ServerRegressions(unittest.TestCase):
         merged = {**lits, placeholder: mark}
         self.assertEqual(len(set(merged.values())), len(merged))
 
+    def test_conversation_slots_defaults_to_64_for_ds41(self):
+        from serve.server import conversation_slots
+
+        class DummyEngine:
+            def __init__(self, spawn):
+                self.spawn = spawn
+                self.info = {}
+
+        self.assertEqual(conversation_slots(DummyEngine(("/bin/ds41_generate", ["--serve", "--ctx", "524288"]))), 64)
+        self.assertEqual(conversation_slots(DummyEngine(("/bin/ds41_generate", ["--serve", "--conv-slots", "16"]))), 16)
+        self.assertIsNone(conversation_slots(DummyEngine(("/bin/ds41_generate", ["--serve", "--no-conv-cache"]))))
+        self.assertIsNone(conversation_slots(DummyEngine(("/bin/ds41_generate", ["--serve", "--conv-cache", "0"]))))
+
+    def test_anthropic_preserve_thinking_and_ds41_template(self):
+        sys.path.insert(0, str(ROOT / "tools/v41"))
+        import dsv41_encoding as E
+        _, _, kw = anthropic_to_messages({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"preserve_thinking": True},
+        })
+        self.assertTrue(kw.get("preserve_thinking"))
+        msgs = [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1", "reasoning_content": "thought-1"},
+            {"role": "user", "content": "q2"},
+        ]
+        dropped = E.encode_messages(msgs, thinking_mode="thinking", drop_thinking=True)
+        kept = E.encode_messages(msgs, thinking_mode="thinking", drop_thinking=False)
+        self.assertNotIn("thought-1", dropped)
+        self.assertIn("thought-1", kept)
+
+    def test_keep_tool_prefix_header_with_tool_choice_none(self):
+        import http.server
+        import json
+        import threading
+        import urllib.request
+        from serve.server import make_handler
+
+        class RecordingDsEngine(DsEngine):
+            def __init__(self, tok, script):
+                super().__init__(tok, script, max_context=8192)
+                self.seen_ids = []
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.seen_ids.append(list(ids))
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+        tok = mini_tokenizer()
+        engine = RecordingDsEngine(tok, "Final summary.")
+        svc = Service(engine, tok, ChatTemplate(TEMPLATE))
+        svc.set_family("deepseek41")
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc))
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/messages"
+            tools = [{"name": "Read", "description": "Read a file",
+                      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+            base_body = {
+                "model": "deepseek-v4.1-flash",
+                "max_tokens": 64,
+                "stream": False,
+                "tools": tools,
+                "messages": [{"role": "user", "content": "summarize"}],
+            }
+            req1 = urllib.request.Request(url, data=json.dumps(base_body).encode(),
+                                          headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+            with urllib.request.urlopen(req1, timeout=10) as r1:
+                self.assertEqual(r1.status, 200)
+            req2 = urllib.request.Request(
+                url,
+                data=json.dumps({**base_body, "tool_choice": {"type": "none"}}).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "anthropic-version": "2023-06-01",
+                    "X-Strata-Keep-Tool-Prefix": "1",
+                },
+            )
+            with urllib.request.urlopen(req2, timeout=10) as r2:
+                self.assertEqual(r2.status, 200)
+                body2 = json.loads(r2.read().decode())
+            self.assertEqual(engine.seen_ids[0], engine.seen_ids[1])
+            self.assertEqual([b["type"] for b in body2["content"]], ["text"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1741,7 +1741,8 @@ int main(int argc, char ** argv) {
     // grows ~0.32 GiB at its first long prompt and then stays), rounded down to 1/16 GiB - not at the free VRAM measured
     // then, which moves by a few slots with the idle time before it.  The measured free VRAM minus the margin still caps
     // it; a seed under the target says so (that seed is not reproducible).
-    std::vector<double> first_seed_gib;   // per stage; -1 = no seed yet
+    std::vector<double> first_seed_gib;
+    bool decode_warm = false;
     // STRATA_DSPARK=<sidecar> (one-shot, greedy): DSpark speculative decoding - the checkpoint's mtp.0-2 draft stack
     // (ds41_dspark) drafts STRATA_DSPARK_DEPTH (default 4, <= 5) tokens, one dense pass verifies them (pass_v).  The
     // drafter loads here, before the VRAM expert cache measures the free memory, so the cache sizes around it.
@@ -1865,16 +1866,26 @@ int main(int argc, char ** argv) {
             const double free_gib = fr / 1073741824.0;
             seed_gib = std::max(0.0, ((double) fr - a.vram_margin_gib * 1073741824.0) / 1073741824.0);
             if (st == 0) seed_free = free_gib;
-            if (reseed_fixed && !explicit_slots) {
+            if (!explicit_slots) {
                 if ((int) first_seed_gib.size() <= st) first_seed_gib.resize((size_t) st + 1, -1.0);
                 double & f0 = first_seed_gib[(size_t) st];
                 if (f0 < 0) {
                     f0 = seed_gib;
-                } else {
+                } else if (reseed_fixed) {
                     const double want = std::max(0.0, std::floor((f0 - reseed_pad) * 16.0) / 16.0);
                     if (seed_gib >= want) seed_gib = want;
                     else std::fprintf(stderr, "serve: re-seed: stage %d has %.3f GiB for slots, under the fixed %.3f GiB - "
                                       "this seed follows the free VRAM (not reproducible)\n", st, seed_gib, want);
+                } else if (a.serve && decode_warm) {
+                    static const double reseed_free = []() {
+                        const char * e = std::getenv("STRATA_SERVE_RESEED_FREE_GIB");
+                        if (!e) e = std::getenv("STRATA_SERVE_REGROW_FREE_GIB");
+                        return e ? std::atof(e) : -1.0;
+                    }();
+                    if (reseed_free >= 0.0) {
+                        const double eff_margin = std::min(a.vram_margin_gib, reseed_free);
+                        seed_gib = std::min(f0, std::max(0.0, free_gib - eff_margin));
+                    }
                 }
             }
 #ifdef STRATA_ENABLE_CUDA
@@ -2302,6 +2313,7 @@ int main(int argc, char ** argv) {
         const int ctxv = (int) ctx;
         std::vector<int> hist;
         int snap_len = -1;
+        int live_snap_slack = (int) kConvPartialMax;
         std::vector<float> snap_logits;   // the last prompt row's logits at the snapshot (a repeated prompt samples from them)
         // s6: DSpark's seed rows (main_hidden) of the snapshot's prompt tail - a repeated prompt (regenerate / a client
         // retry) feeds no new tokens, so without them DSpark had nothing to seed from and the whole answer decoded
@@ -2553,7 +2565,8 @@ int main(int argc, char ** argv) {
             const double t0 = now_ms();
             std::string perr;
             const int64_t id = pool.save(dense, hist.data(), live_id.data(), live_id.size(), snap_len,
-                                         snap_logits.empty() ? nullptr : snap_logits.data(), snap_logits.size(), perr);
+                                         snap_logits.empty() ? nullptr : snap_logits.data(), snap_logits.size(), perr,
+                                         live_snap_slack);
             note_pool_identity(id, live_prefix_identity);
             std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (%s%s%s)\n",
                          id ? "parked" : "skipped", snap_len, now_ms() - t0, pool.size(), pool.bytes(), pool.evictions(), why,
@@ -2662,6 +2675,7 @@ int main(int argc, char ** argv) {
             std::string persistent_identity;
             std::vector<PrefixPending> prefix_pending;
             int snap_len = -1;
+            int snap_slack = (int) kConvPartialMax;
             std::vector<float> snap_logits, snap_seed;
             int snap_seed_n = 0;
             bool live_dirty = false;
@@ -2717,6 +2731,7 @@ int main(int argc, char ** argv) {
             std::swap(hist, c.hist);
             std::swap(live_id, c.live_id);
             std::swap(snap_len, c.snap_len);
+            std::swap(live_snap_slack, c.snap_slack);
             std::swap(snap_logits, c.snap_logits);
             std::swap(snap_seed, c.snap_seed);
             std::swap(snap_seed_n, c.snap_seed_n);
@@ -2757,7 +2772,8 @@ int main(int argc, char ** argv) {
             const double t0 = now_ms();
             std::string perr;
             const int64_t id = pool.save(dense, c.hist.data(), c.live_id.data(), c.live_id.size(), c.snap_len,
-                                         c.snap_logits.empty() ? nullptr : c.snap_logits.data(), c.snap_logits.size(), perr);
+                                         c.snap_logits.empty() ? nullptr : c.snap_logits.data(), c.snap_logits.size(), perr,
+                                         c.snap_slack);
             note_pool_identity(id, c.persistent_identity);
             std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (%s, slot %d%s%s)\n",
                          id ? "parked" : "skipped", c.snap_len, now_ms() - t0, pool.size(), pool.bytes(), pool.evictions(), why,
@@ -3447,7 +3463,7 @@ int main(int argc, char ** argv) {
                     const size_t common = conv_common_prefix(hist.data(), live_id.data(), live_id.size(), hist.size(),
                                                              ids.data(), rid.data(), rid.size(), ids.size());
                     const int64_t live_offer_part = snap_len > 0 && common < (size_t) snap_len
-                                                        ? conv_partial_resume((int64_t) common, (int64_t) snap_len)
+                                                        ? conv_partial_resume((int64_t) common, (int64_t) snap_len, live_snap_slack)
                                                         : 0;
                     int64_t offered = snap_len > 0 && common >= (size_t) snap_len ? snap_len : 0;
                     if (!hist.empty() && common == hist.size() && common < ids.size()) offered = common;
@@ -3488,6 +3504,7 @@ int main(int argc, char ** argv) {
                             hist.swap(restored_hist);
                             live_id.swap(restored_images);
                             snap_len = disk_replay ? -1 : (int) state.pos;
+                            live_snap_slack = (int) kConvPartialMax;
                             snap_logits = std::move(state.logits);
                             snap_seed = std::move(state.seed); snap_seed_n = state.seed_rows;
                             live_dirty = false; live_prefix_identity.swap(restored_identity);
@@ -3529,7 +3546,7 @@ int main(int argc, char ** argv) {
                 // what the live state offers (the rules below): its history continued, or its snapshot restored
                 int live = 0;
                 const int live_part = snap_len > 0 && lcp < (size_t) snap_len
-                                          ? (int) conv_partial_resume((int64_t) lcp, (int64_t) snap_len)
+                                          ? (int) conv_partial_resume((int64_t) lcp, (int64_t) snap_len, live_snap_slack)
                                           : 0;
                 if (!hist.empty() && lcp == hist.size() && lcp < ids.size()) live = (int) lcp;
                 else if (cont_last) live = (int) lcp - 1;
@@ -3563,8 +3580,14 @@ int main(int argc, char ** argv) {
                         // positions [0, pr) are this prompt's own (the match is strict on token + identity)
                         hist.assign(ids.begin(), ids.begin() + pr);
                         live_id.assign(rid.begin(), rid.begin() + std::min<size_t>(rid.size(), (size_t) pr));
-                        if (pr == rs.pos) { snap_len = (int) rs.pos; snap_logits = rs.logits; }
-                        else snap_len = -1;
+                        if (pr == rs.pos) {
+                            snap_len = (int) rs.pos;
+                            snap_logits = rs.logits;
+                            live_snap_slack = (int) m.pos_slack;
+                        } else {
+                            snap_len = -1;
+                            live_snap_slack = (int) kConvPartialMax;
+                        }
                         {
                             const auto known = pool_identity.find(m.rec);
                             if (known != pool_identity.end()) live_prefix_identity = known->second;
@@ -3659,31 +3682,24 @@ int main(int argc, char ** argv) {
                 reused = (int) lcp - 1;
                 hist.resize((size_t) reused);
             }
-            else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len == ids.size() && dense.restore()) {
-                hist.resize((size_t) snap_len);   // the same prompt again (regenerate): its end state + saved logits
+            else if (snap_len > 0 && !snap_logits.empty() && lcp >= (size_t) snap_len && (size_t) snap_len == ids.size() && dense.restore()) {
+                hist.resize((size_t) snap_len);
                 reused = snap_len;
                 last_logits = snap_logits;
                 regen = true;
             } else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len < ids.size() && dense.restore()) {
                 hist.resize((size_t) snap_len);
                 reused = snap_len;
-            } else if (rewind1 && !unparked && snap_len > 1 && lcp + 1 == (size_t) snap_len && lcp < ids.size() && dense.restore()) {
-                // STRATA_SERVE_REWIND1=1 (opt-in): the request matches the snapshot's prompt except its LAST token -
-                // DeepSeek's template, in thinking mode, re-renders the previous turn's "<think>" generation prompt as
-                // "</think>" once a new user message follows (drop_thinking), so every new user message re-read the whole
-                // conversation.  Restore the snapshot and re-feed from that token: one token back is exact - after
-                // restore() the window ring holds [P - RAW, P) and the ratio-2 compressor state P - 2, P - 1, so the
-                // re-fed token's window and group partner are intact; KV / compressed / indexer rows and Engram's history
-                // are positional and are overwritten.  Two tokens back would not be (see the partial unpark above).
+            } else if (rewind1 && !unparked && snap_len > 1 && live_snap_slack >= 1 && lcp + 1 == (size_t) snap_len && lcp < ids.size() && dense.restore()) {
                 hist.resize(lcp);
                 if (live_id.size() > lcp) live_id.resize(lcp);
                 reused = (int) lcp;
                 std::fprintf(stderr, "serve: rewound the snapshot one token (%d -> %zu)\n", snap_len, lcp);
                 snap_len = -1;
             } else if (!unparked && snap_len > 0 && lcp < (size_t) snap_len &&
-                       conv_partial_resume((int64_t) lcp, (int64_t) snap_len) > 0 &&
-                       (size_t) conv_partial_resume((int64_t) lcp, (int64_t) snap_len) < ids.size()) {
-                const size_t ps = (size_t) conv_partial_resume((int64_t) lcp, (int64_t) snap_len);
+                       conv_partial_resume((int64_t) lcp, (int64_t) snap_len, live_snap_slack) > 0 &&
+                       (size_t) conv_partial_resume((int64_t) lcp, (int64_t) snap_len, live_snap_slack) < ids.size()) {
+                const size_t ps = (size_t) conv_partial_resume((int64_t) lcp, (int64_t) snap_len, live_snap_slack);
                 if (pool_on) {
                     save_live("partial");
                     std::string ferr2;
@@ -4500,8 +4516,9 @@ int main(int argc, char ** argv) {
                 if (btrace) std::fprintf(stderr, "strata batch: the turn's snapshot stays at %d (this request re-feeds its own output)\n", snap_len);
             } else if (total > reused && (!is_vision || pool_on) && dense.snapshot(total)) {
                 snap_len = total;
+                live_snap_slack = (int) kConvPartialMax;
                 snap_logits = last_logits;
-                snap_seed.swap(cur_seed);   // this prompt's DSpark tail rows (0 rows when DSpark is off / no tail ran)
+                snap_seed.swap(cur_seed);
                 snap_seed_n = cur_seed_n;
             }
             cur_seed_n = 0;
@@ -4542,6 +4559,8 @@ int main(int argc, char ** argv) {
             dense.route_meter(true);
             const double td0 = now_ms();
             int gen = 0, pos = total;
+            int dec_fed_end = total;
+            int last_pass_p0 = -1, last_pass_n = 0;
             const char * finish = "length";
             std::vector<float> lg = last_logits;
 #if defined(DS41_HAVE_DSPARK)
@@ -4601,10 +4620,40 @@ int main(int argc, char ** argv) {
                 static const int lk_max = std::getenv("STRATA_SERVE_LOOKUP") ? std::max(0, std::min(kVerify - 2, std::atoi(std::getenv("STRATA_SERVE_LOOKUP")))) : 0;
                 static const int lk_g = std::getenv("STRATA_LOOKUP_NGRAM") ? std::max(1, std::atoi(std::getenv("STRATA_LOOKUP_NGRAM"))) : 3;
                 static const bool lk_agree = !(std::getenv("STRATA_LOOKUP_AGREE") && std::getenv("STRATA_LOOKUP_AGREE")[0] == '0');
+                static const bool lk_early_full = std::getenv("STRATA_LOOKUP_EARLY_FULL") && std::getenv("STRATA_LOOKUP_EARLY_FULL")[0] == '1';
                 int lk_cool = 0, lk_back = 1;
                 long lk_pass = 0, lk_dr = 0, lk_acc = 0;
                 int dr[kVerify] = {0};
-                auto emit = [&](int tok) -> bool {   // false = stop here
+                constexpr uint32_t kLkMask = 65535u;
+                std::vector<int> lk_head;
+                std::vector<int> lk_prev;
+                auto lk_hash = [&](auto && at, int end_pos) -> uint32_t {
+                    uint32_t h = 2166136261u;
+                    for (int j = lk_g; j >= 0; --j) {
+                        h ^= (uint32_t) at(end_pos - j);
+                        h *= 16777619u;
+                    }
+                    h ^= h >> 16;
+                    return h & kLkMask;
+                };
+                auto lk_index_pos = [&](int qpos) {
+                    if (lk_max <= 0) return;
+                    if ((size_t) qpos >= lk_prev.size()) lk_prev.resize((size_t) qpos + 1, -1);
+                    if (qpos < lk_g) return;
+                    const uint32_t h = lk_hash([&](int i) { return hist[(size_t) i]; }, qpos);
+                    lk_prev[(size_t) qpos] = lk_head[h];
+                    lk_head[h] = qpos;
+                };
+                if (lk_max > 0) {
+                    lk_head.assign(kLkMask + 1, -1);
+                    lk_prev.assign(hist.size(), -1);
+                    for (int q = lk_g; q < (int) hist.size(); ++q) {
+                        const uint32_t h = lk_hash([&](int i) { return hist[(size_t) i]; }, q);
+                        lk_prev[(size_t) q] = lk_head[h];
+                        lk_head[h] = q;
+                    }
+                }
+                auto emit = [&](int tok) -> bool {
                     std::printf("T %d\n", tok);
                     std::fflush(stdout);
                     ++gen;
@@ -4650,14 +4699,21 @@ int main(int argc, char ** argv) {
                         if (max_new > 0) cap = std::min(cap, max_new - gen);
                         cap = std::min(cap, ctxv - (P + 3));
                         if (cap >= 2 && n > lk_g + 1) {
-                            for (int q = n - 1; q >= lk_g; --q) {
+                            const uint32_t h = lk_hash(sq, n);
+                            int probes = 0, steps = 0;
+                            for (int q = lk_head[h]; q >= lk_g && steps < 256 && probes < 64; q = lk_prev[(size_t) q], ++steps) {
                                 if (hist[(size_t) q] != t) continue;
                                 int m = 1;
                                 while (m < 64 && q - m >= 0 && hist[(size_t) (q - m)] == sq(n - m)) ++m;
                                 if (m < lk_g + 1) continue;
-                                const int L = std::min({cap, m - lk_g + 1, n - q});
-                                if (L < 2) break;   // the latest match copies too little: not worth a pass
-                                if (lk_agree && sq(q + 1) != sp_ids[0]) break;
+                                ++probes;
+                                if (lk_agree && sq(q + 1) != sp_ids[0]) continue;
+                                int d_agree = 0;
+                                const int max_da = std::min({k, n - q, cap});
+                                while (d_agree < max_da && sq(q + 1 + d_agree) == sp_ids[d_agree]) ++d_agree;
+                                const int L = (lk_early_full && m >= 8 && d_agree >= 2) ? std::min(cap, n - q) : std::min({cap, m - lk_g + 1, n - q});
+                                if (L < 2) continue;
+                                if (probes > 1 && (L <= k || (lk_agree && (k < 2 ? d_agree < 1 : d_agree < 2)))) continue;
                                 for (int i = 0; i < L; ++i) lkr[i] = sq(q + 1 + i);
                                 lk_k = L;
                                 lk_match = m;
@@ -4695,6 +4751,9 @@ int main(int argc, char ** argv) {
                     const int r0 = refeed ? 1 : 0, p0 = refeed ? P : P + 1;
                     const double tq0 = now_ms();
                     if (!pass_v(vt.data(), (int) vt.size(), p0)) { finish = "error"; break; }
+                    dec_fed_end = p0 + (int) vt.size();
+                    last_pass_p0 = p0;
+                    last_pass_n = (int) vt.size();
                     const double tq1 = now_ms();
                     int acc = 0, tn = -1;
                     Q36Grammar trial = grammar;
@@ -4704,8 +4763,7 @@ int main(int argc, char ** argv) {
                         if (grammar_status <= 0) break;
                         if (!spec_accept(dist, dr[acc], rng, tn)) break;
                         trial.accept(dr[acc]);
-                        // Later verify rows are unreachable once an accepted draft ends the reply.
-                        if (grammar.active() && is_stop(dr[acc])) { tn = dr[acc]; ++acc; break; }
+                        if (is_stop(dr[acc])) { tn = dr[acc]; ++acc; break; }
                     }
                     if (grammar_status <= 0) { finish = grammar_status < 0 ? "nonfinite" : "grammar"; break; }
                     if (acc == k && tn < 0) tn = grammar_sample(trial, vlog.data() + (size_t) (r0 + k) * nv, nv, temp, tk, top_p, min_p, rng);
@@ -4766,8 +4824,13 @@ int main(int argc, char ** argv) {
                         if (!is_lk && k > 0) cost_pol.observe_probs(round_p, k, acc);
                     }
                     hist.push_back(t);
+                    lk_index_pos((int) hist.size() - 1);
                     bool more = true;
-                    for (int i = 0; i < acc && more; ++i) { hist.push_back(drafts[i]); more = emit(drafts[i]); }
+                    for (int i = 0; i < acc && more; ++i) {
+                        hist.push_back(drafts[i]);
+                        lk_index_pos((int) hist.size() - 1);
+                        more = emit(drafts[i]);
+                    }
                     prev = acc == 0 ? t : drafts[acc - 1];
                     dirty = acc < k;
                     P += 1 + acc;
@@ -4819,12 +4882,14 @@ int main(int argc, char ** argv) {
                 if (is_stop(tok)) { finish = "stop"; break; }
                 if ((max_new > 0 && gen >= max_new) || pos + 1 >= ctxv) break;
                 if (!step(tok, pos) || !head_logits(0, 1, lg.data())) { finish = "error"; break; }
+                dec_fed_end = pos + 1;
                 hist.push_back(tok);
                 ++pos;
                 tier.rebalance_tick();
             }
             const double dec_ms = now_ms() - td0;
             const Ds41MoeStats st = tier.stats();
+            if (gen > 0 && std::strcmp(finish, "error") != 0) decode_warm = true;
             if (std::strcmp(finish, "error") == 0) {
                 std::fprintf(stderr, "serve: decode failed: %s\n", ferr.c_str());
                 hist.clear();
@@ -4905,7 +4970,41 @@ int main(int argc, char ** argv) {
             std::printf("DONE %d %d %.1f %.1f %s 0 0 %d %lld %lld 0 %lld 0 %d\n", gen, total, prompt_ms, dec_ms, finish, reused,
                         (long long) st.hits, (long long) st.lookups(), (long long) st.file_tier, total - reused);
             std::fflush(stdout);
-            if (admit >= 0) {   // BADM: the request decodes on in its slot (the windows), or it is done
+            auto snapshot_decode_end = [&]() {
+                const bool dec_ok = std::strcmp(finish, "stop") == 0 || std::strcmp(finish, "length") == 0 ||
+                                    std::strcmp(finish, "cancel") == 0;
+                if (gen <= 0 || !dec_ok || (is_vision && !pool_on)) return;
+                if (pool_on && snap_len == total && total >= std::max(1, park_min)) {
+                    save_live("prompt");
+                    std::string ferr2;
+                    pool.fence(&ferr2);
+                }
+                const int dec_snap = (dec_fed_end == (int) hist.size()) ? (int) hist.size() : (int) (hist.size() & ~size_t(1));
+                const int dec_slack = (int) std::max<int64_t>(0, kConvPartialMax - (dec_fed_end - dec_snap));
+                if (dec_snap <= snap_len || dec_fed_end < dec_snap || dec_fed_end - dec_snap > (int) kConvPartialMax) return;
+                if (pool_on) {
+                    std::string ferr2;
+                    pool.fence(&ferr2);
+                }
+                if (!dense.snapshot(dec_snap)) return;
+                snap_len = dec_snap;
+                live_snap_slack = dec_slack;
+                snap_seed_n = 0;
+#if defined(DS41_HAVE_DSPARK)
+                if (sp_t >= 0) {
+                    if (last_pass_p0 >= 0 && dec_snap - 1 >= last_pass_p0 && dec_snap - 1 < last_pass_p0 + last_pass_n) {
+                        const float * r = vlog.data() + (size_t) (dec_snap - 1 - last_pass_p0) * nv;
+                        snap_logits.assign(r, r + nv);
+                    } else {
+                        snap_logits.clear();
+                    }
+                    return;
+                }
+#endif
+                if (dec_snap == (int) hist.size() && (int) lg.size() == nv) snap_logits = lg;
+                else snap_logits.clear();
+            };
+            if (admit >= 0) {
                 const bool cont = gen == 1 && last_tok >= 0 && admit_max > 1 && std::strcmp(finish, "length") == 0 &&
                                   (int) hist.size() == total && total + 1 < ctxv;
                 if (cont) {
@@ -4930,30 +5029,31 @@ int main(int argc, char ** argv) {
                 ++batch_epoch;
                 if (!cont) {
                     publish_prefixes(request_prefix_pending, std::strcmp(finish, "cancel") != 0 && std::strcmp(finish, "error") != 0);
-                    save_live("turn end");
                     if (std::strcmp(finish, "cancel") != 0 && std::strcmp(finish, "error") != 0)
                         persistent_save(live_prefix_identity, hist, live_id, snap_len, snap_logits, snap_seed, snap_seed_n, my_slot);
-                }   // (a slot that decodes on goes to the pool at its BDONE)
+                    snapshot_decode_end();
+                    save_live("turn end");
+                }
             }
-            // batch slots: every turn's boundary into the pool at once (an async copy of the new tail).  With one live
-            // state the pool got it when the next request overwrote it; with slots a side request takes another slot,
-            // nothing is overwritten, and an earlier boundary of this conversation (an edited turn's resume point) would
-            // be gone with the slot's next snapshot (20.10 card: c3edit read 8185 tokens again instead of resuming at 8081)
             else if (my_slot >= 0) {
                 publish_prefixes(request_prefix_pending, std::strcmp(finish, "cancel") != 0 && std::strcmp(finish, "error") != 0);
-                save_live("turn end");
                 if (std::strcmp(finish, "cancel") != 0 && std::strcmp(finish, "error") != 0)
                     persistent_save(live_prefix_identity, hist, live_id, snap_len, snap_logits, snap_seed, snap_seed_n, my_slot);
+                snapshot_decode_end();
+                save_live("turn end");
 #if defined(DS41_HAVE_DSPARK)
-                dsp_slot = my_slot;         // a solo request: DSpark's window is this slot's conversation now
+                dsp_slot = my_slot;
                 dsp_epoch = batch_epoch;
 #endif
-            } else if (std::strcmp(finish, "cancel") != 0 && std::strcmp(finish, "error") != 0) {
-                publish_prefixes(request_prefix_pending, true);
-                persistent_save(live_prefix_identity, hist, live_id, snap_len, snap_logits, snap_seed, snap_seed_n, my_slot);
+            } else {
+                if (std::strcmp(finish, "cancel") != 0 && std::strcmp(finish, "error") != 0) {
+                    publish_prefixes(request_prefix_pending, true);
+                    persistent_save(live_prefix_identity, hist, live_id, snap_len, snap_logits, snap_seed, snap_seed_n, my_slot);
+                }
+                snapshot_decode_end();
             }
         }
-        if (NS == 0 && snap_len > 0 && hist.size() >= (size_t) snap_len)
+        if (NS == 0 && snap_len > 0 && !snap_logits.empty() && hist.size() >= (size_t) snap_len)
             persistent_save(live_prefix_identity, hist, live_id, snap_len, snap_logits, snap_seed, snap_seed_n, -1, true);
         persistent_prefix.flush();
         tier.close();

@@ -1831,7 +1831,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // matrix (the same rows: a row's dot product does not depend on the matrix's row count)
     ggml_tensor * qa_m = nullptr, * kv_m = nullptr;
     static const bool passv_fuse_qkv = env_on("STRATA_PASSV_FUSE", false);
-    if (n == 1 || (passv_fuse_qkv && n <= 8)) {
+    if (n == 1 || (passv_fuse_qkv && n <= 17)) {
         const auto jt = im.w.t.find("blk." + std::to_string(il) + ".attn_qkv_a.weight");
         if (jt != im.w.t.end()) {
             const int64_t rqa = im.BL(il, "attn_q_a.weight")->ne[1], rkv = im.BL(il, "attn_kv.weight")->ne[1];

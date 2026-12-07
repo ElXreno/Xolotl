@@ -193,6 +193,7 @@ class Ds41Template:
                     reference_markers.append(marker)
                     parts[index] = {"type": "text", "text": marker}
         prompt = E.encode_messages(encoder_messages, thinking_mode=mode,
+                                   drop_thinking=not bool(kw.get("preserve_thinking")),
                                    reasoning_effort=_level(kw.get("reasoning_effort")))
         for marker in reference_markers:
             prompt = prompt.replace(marker, E.IMAGE_PLACEHOLDER)
