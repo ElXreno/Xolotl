@@ -1365,7 +1365,8 @@ class StrataEngine:
             self.gen = self.__dict__.get("gen", 0) + 1
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
-        self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self.wlock = threading.Lock()
+        self._ipc_last_ids: tuple[int, ...] = ()
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
@@ -1659,17 +1660,15 @@ class StrataEngine:
 
 
 
-    def _send_owned_batch_legacy(self, text, cancel, slot, born):
-        """Publish a pinned slot owner and its BGEN atomically against watcher BSTOP.
-
-        Q36's per-worker input accepts BSTOP during admission as well as decode.
-        Other batch engines retain their existing admission cancellation protocol.
-        """
+    def _send_owned_batch_legacy(self, text, cancel, slot, born, prompt_ids=None):
         with self.wlock:
             if cancel.is_set():
                 return None
             if self.gen != born or not self.alive():
                 raise EngineDied("the engine changed before this request was sent")
+            cur = None
+            if prompt_ids is not None:
+                text, cur = self._format_delta_prompt(text, prompt_ids)
             owner = (slot, born, self.proc, object())
             if str((self.info or {}).get("batch_pinned", 0)) == "1":
                 if not hasattr(self, "_slot_cancel_owners"):
@@ -1679,8 +1678,9 @@ class StrataEngine:
             try:
                 self.proc.stdin.write(text + "\n")
                 self.proc.stdin.flush()
+                if cur is not None:
+                    self._ipc_last_ids = cur
             except (OSError, AttributeError):
-                # The caller has not received owner yet, so undo publication here.
                 owners = getattr(self, "_slot_cancel_owners", {})
                 tokens = getattr(self, "_slot_cancel_tokens", {})
                 if owners.get(cancel) is owner:
@@ -1690,19 +1690,17 @@ class StrataEngine:
                 raise EngineDied("the engine stopped before this request was sent") from None
             return owner
 
-    def _send_owned_batch(self, text, cancel, slot, born):
+    def _send_owned_batch(self, text, cancel, slot, born, prompt_ids=None):
         if not getattr(self, "_batch_cancel_enabled", False):
-            return self._send_owned_batch_legacy(text, cancel, slot, born)
-        """Publish a pinned slot owner and its BGEN atomically against watcher BSTOP.
-
-        Q36's per-worker input accepts BSTOP during admission as well as decode.
-        Other batch engines retain their existing admission cancellation protocol.
-        """
+            return self._send_owned_batch_legacy(text, cancel, slot, born, prompt_ids=prompt_ids)
         with self.wlock:
             if cancel.is_set():
                 return None
             if self.gen != born or not self.alive():
                 raise EngineDied("the engine changed before this request was sent")
+            cur = None
+            if prompt_ids is not None:
+                text, cur = self._format_delta_prompt(text, prompt_ids)
             epoch = 0
             if self._batch_cancel_enabled and str((self.info or {}).get("batch_cancel_epoch",0)) == "1":
                 self._batch_cancel_epoch = getattr(self,"_batch_cancel_epoch",0) + 1
@@ -1724,8 +1722,9 @@ class StrataEngine:
             try:
                 self.proc.stdin.write(text + "\n")
                 self.proc.stdin.flush()
+                if cur is not None:
+                    self._ipc_last_ids = cur
             except (OSError, AttributeError):
-                # The caller has not received owner yet, so undo publication here.
                 with getattr(self,"cancel_owner_lock",None) or contextlib.nullcontext():
                     owners = getattr(self, "_slot_cancel_owners", {})
                     tokens = getattr(self, "_slot_cancel_tokens", {})
@@ -2100,6 +2099,30 @@ class StrataEngine:
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
+
+    def _format_delta_prompt(self, head: str, prompt_ids) -> tuple[str, tuple[int, ...]]:
+        cur = tuple(int(t) for t in prompt_ids)
+        prev = getattr(self, "_ipc_last_ids", ())
+        if len(cur) >= 2 and str((self.info or {}).get("delta_gen", 0)) == "1" and prev:
+            lim = min(len(prev), len(cur) - 1)
+            pfx = 0
+            for step in (4096, 64, 1):
+                while pfx + step <= lim and prev[pfx:pfx + step] == cur[pfx:pfx + step]:
+                    pfx += step
+            if pfx >= 32:
+                return f"{head} prefix={pfx} {','.join(map(str, cur[pfx:]))}", cur
+        return f"{head} {','.join(map(str, cur))}", cur
+
+    def _send_prompt(self, head: str, prompt_ids):
+        try:
+            with self.wlock:
+                text, cur = self._format_delta_prompt(head, prompt_ids)
+                btrace("send>", text[:60])
+                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.flush()
+                self._ipc_last_ids = cur
+        except (OSError, AttributeError):
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
     def _send(self, text: str):
         btrace("send>", text[:60])
@@ -2528,7 +2551,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send_prompt(head, prompt)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2669,8 +2692,7 @@ class StrataEngine:
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     self._forget_batch_owner(cancel, cancel_owner)
-                    cancel_owner = self._send_owned_batch(
-                        f"{head} {','.join(str(int(t)) for t in prompt)}", cancel, slot, born)
+                    cancel_owner = self._send_owned_batch(head, cancel, slot, born, prompt_ids=prompt)
                     if cancel_owner is None:   # cancellation won before admission: no command was sent
                         return
                     if deadline is not None:
@@ -3051,15 +3073,16 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        command = f"{head} {','.join(str(int(t)) for t in ids)}\n"
         try:
             with getattr(self, "wlock", None) or contextlib.nullcontext():
                 if cancel.is_set():
                     return
                 self._running_cancel = cancel
-                self.proc.stdin.write(command)
+                command, cur = self._format_delta_prompt(head, ids)
+                self.proc.stdin.write(command + "\n")
                 self.proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died (not the client)
+                self._ipc_last_ids = cur
+        except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt

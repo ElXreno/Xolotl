@@ -519,22 +519,27 @@ struct RemoteChunk {
 /// STRATA_CHUNK_CPU=1 on; _FRAC: the share of the layer's streamed bytes the CPU takes (default 0.5); _MAXTOK: an
 /// expert with more tokens stays on the card (default 8, one pool job); _MAXN: wider batches skip it (default 2048).
 struct ChunkCpu {
-    std::vector<char> mask_e;         ///< the current layer: expert -> the CPU computes it in this call
-    bool pending = false;             ///< the current run_chunk's CPU work is out (th running or done, not collected)
-    int64_t nr = 0;                   ///< its rows (entries)
-    std::vector<int32_t> rrow;        ///< CPU row i -> parts row (the entry j)
-    std::vector<int32_t> ent_tok;     ///< CPU row i -> token
-    std::vector<int32_t> ue, ufirst;  ///< the CPU experts; expert u owns rows [ufirst[u], ufirst[u + 1])
-    float* h_rows = nullptr;          ///< mapped pinned rows (nr x H): the scatter reads them over the link
+    std::vector<char> mask_e;
+    bool pending = false;
+    int64_t nr = 0;
+    std::vector<int32_t> rrow;
+    std::vector<int32_t> ent_tok;
+    std::vector<int32_t> utok;
+    std::vector<int32_t> tmap;
+    std::vector<int32_t> ue, ufirst;
+    float* h_rows = nullptr;
     float* h_rows_dev = nullptr;
     int64_t h_cap = 0;
     float* h_x = nullptr;
+    float* h_x_dev = nullptr;
     int64_t h_x_cap = 0;
     int32_t* d_rrow = nullptr;
     int64_t d_cap = 0;
-    std::unique_ptr<strata::kernels::cpu::ActQ[]> actq;   ///< per token (Q2_0-class kernels)
+    int32_t* d_utok = nullptr;
+    int64_t d_utok_cap = 0;
+    std::unique_ptr<strata::kernels::cpu::ActQ[]> actq;
     int64_t actq_cap = 0;
-    std::vector<uint8_t> nact;        ///< per (token, gate/up act format) native activations
+    std::vector<uint8_t> nact;
     std::vector<char> act_done;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
     std::thread th;
@@ -1011,6 +1016,10 @@ struct Gpu {
         if (h_dummy) cudaFreeHost(h_dummy);
         if (h_x) cudaFreeHost(h_x);
         if (h_parts) cudaFreeHost(h_parts);
+        if (lra) {
+            for (auto& t : lra->th) if (t.joinable()) t.join();
+            lra->th.clear();
+        }
         for (void* p : {c_x, c_xq, c_parts, c_scratch, c_ptr, c_start, c_ng, c_dst, c_tokv, c_stage[0], c_stage[1], c_w, c_out})
             if (p) cudaFree(p);
         for (uint8_t* p : c_bounce)
@@ -1027,12 +1036,12 @@ struct Gpu {
         spec.reset();
         cache.reset();
         arena.close();
-        if (lra) for (auto& t : lra->th) t.join();
         if (ccpu) {
             if (ccpu->th.joinable()) ccpu->th.join();
             if (ccpu->h_rows) cudaFreeHost(ccpu->h_rows);
             if (ccpu->h_x) cudaFreeHost(ccpu->h_x);
             if (ccpu->d_rrow) cudaFree(ccpu->d_rrow);
+            if (ccpu->d_utok) cudaFree(ccpu->d_utok);
             ccpu.reset();
         }
         *this = Gpu();
@@ -4228,8 +4237,9 @@ void Ds41MoeTier::prefetch(int64_t layer, const int32_t* top16, int n) {
     // candidates first, predicted order within each class.  usage: the same, then the expert this layer used most
     // recently first (arena_adapt's last_use; falls back to predicted order while that history is empty).
     static const char* pf_order = std::getenv("STRATA_PF_ORDER");
+    const bool pf_off = pf_order && (std::strcmp(pf_order, "off") == 0 || std::strcmp(pf_order, "0") == 0);
     const bool pf_usage = pf_order && std::strcmp(pf_order, "usage") == 0;
-    const bool pf_reorder = pf_usage || (pf_order && std::strcmp(pf_order, "arena") == 0);
+    const bool pf_reorder = !pf_off && (pf_usage || !pf_order || std::strcmp(pf_order, "arena") == 0);
     int ord[Ds41MoeConfig::kPredW];
     for (int i = 0; i < n; ++i) ord[i] = i;
     if (pf_reorder) {
@@ -7834,8 +7844,13 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
     static const double frac = std::getenv("STRATA_CHUNK_CPU_FRAC") ? std::atof(std::getenv("STRATA_CHUNK_CPU_FRAC")) : 0.5;
     static const int maxtok = std::getenv("STRATA_CHUNK_CPU_MAXTOK") ? std::max(1, std::atoi(std::getenv("STRATA_CHUNK_CPU_MAXTOK"))) : cpu::MAXT;
     static const int maxn = std::getenv("STRATA_CHUNK_CPU_MAXN") ? std::atoi(std::getenv("STRATA_CHUNK_CPU_MAXN")) : 2048;
+    static const bool wide_on = std::getenv("XOLOTL_CHUNK_CPU_WIDE") && std::atoi(std::getenv("XOLOTL_CHUNK_CPU_WIDE")) == 1;
+    static const int wide_maxtok = std::getenv("XOLOTL_CHUNK_CPU_WIDE_MAXTOK") ? std::max(1, std::atoi(std::getenv("XOLOTL_CHUNK_CPU_WIDE_MAXTOK"))) : 32;
+    static const double wide_gb = std::getenv("XOLOTL_CHUNK_CPU_WIDE_GB") ? std::atof(std::getenv("XOLOTL_CHUNK_CPU_WIDE_GB")) : 0.75;
+    static const int wide_maxent = std::getenv("XOLOTL_CHUNK_CPU_WIDE_MAXENT") ? std::max(64, std::atoi(std::getenv("XOLOTL_CHUNK_CPU_WIDE_MAXENT"))) : 1536;
     Gpu& gp = *im.gpu;
-    if (!on || frac <= 0 || !im.pool || (!x_host && !x_dev) || n > maxn || im.cfg.saliency) return false;
+    const bool is_wide_cpu = n > maxn;
+    if (!on || frac <= 0 || !im.pool || (!x_host && !x_dev) || (is_wide_cpu && (!wide_on || wide_gb <= 0)) || im.cfg.saliency) return false;
     if (!gp.ccpu) gp.ccpu = std::make_unique<ChunkCpu>();
     ChunkCpu& c = *gp.ccpu;
     chunk_cpu_drop(gp);
@@ -7845,20 +7860,22 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
         if (ids[j] < 0 || ids[j] >= NX) return false;
         ++cnt[(size_t) ids[j]];
     }
-    std::vector<char> pre((size_t) NX, 0);   // prestaged: already on the card
+    std::vector<char> pre((size_t) NX, 0);
     if (gp.c_pre_layer == (int) layer)
         for (int32_t e : gp.c_pre_e) if (e >= 0 && e < NX) pre[(size_t) e] = 1;
-    double stream_b = 0;   // what crosses the link for this layer (arena + file tier)
+    const int eff_maxtok = is_wide_cpu ? std::max(maxtok, wide_maxtok) : maxtok;
+    double stream_b = 0;
     std::vector<int32_t> cand;
     for (int64_t e = 0; e < NX; ++e) {
         if (!cnt[(size_t) e] || pre[(size_t) e]) continue;
-        if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;   // a VRAM hit
+        if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;
         stream_b += (double) im.bl[(size_t) im.g.cls(layer, e)];
-        if (cnt[(size_t) e] <= maxtok && gp.arena.ptr(layer, e)) cand.push_back((int32_t) e);
+        if (cnt[(size_t) e] <= eff_maxtok && gp.arena.ptr(layer, e)) cand.push_back((int32_t) e);
     }
     if (cand.empty()) return false;
     std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) { return cnt[(size_t) a] < cnt[(size_t) b]; });
-    const double budget = frac * stream_b;
+    const double budget = is_wide_cpu ? std::min(frac * stream_b, wide_gb * 1e9) : (frac * stream_b);
+    const int64_t max_entries = is_wide_cpu ? (int64_t) wide_maxent : NE;
     c.mask_e.assign((size_t) NX, 0);
     c.ue.clear();
     c.ufirst.clear();
@@ -7868,6 +7885,7 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
     for (int32_t e : cand) {
         const double b = (double) im.bl[(size_t) im.g.cls(layer, e)];
         if (took + b > budget) break;
+        if (is_wide_cpu && (int64_t) at + cnt[(size_t) e] > max_entries) break;
         took += b;
         c.mask_e[(size_t) e] = 1;
         c.ue.push_back(e);
@@ -7877,16 +7895,27 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
     }
     c.ufirst.push_back(at);
     const int64_t nr = at;
-    if (nr == 0 || nr == NE) return false;   // nr == NE: the passes need an entry of their own (the weighted sum)
+    if (nr == 0 || nr == NE) return false;
     c.rrow.resize((size_t) nr);
     c.ent_tok.resize((size_t) nr);
+    c.utok.clear();
+    if ((int64_t) c.tmap.size() < n) c.tmap.assign((size_t) n, -1);
     for (int64_t j = 0; j < NE; ++j) {
         const int32_t e = ids[j];
         if (!c.mask_e[(size_t) e]) continue;
         const int32_t q = first[(size_t) e]++;
+        const int32_t raw_t = (int32_t) (j / K);
+        int32_t u = c.tmap[(size_t) raw_t];
+        if (u < 0) {
+            u = (int32_t) c.utok.size();
+            c.tmap[(size_t) raw_t] = u;
+            c.utok.push_back(raw_t);
+        }
         c.rrow[(size_t) q] = (int32_t) j;
-        c.ent_tok[(size_t) q] = (int32_t) (j / K);
+        c.ent_tok[(size_t) q] = u;
     }
+    for (int32_t raw_t : c.utok) c.tmap[(size_t) raw_t] = -1;
+    const int64_t nu = (int64_t) c.utok.size();
     if (nr > c.h_cap) {
         if (c.h_rows) cudaFreeHost(c.h_rows);
         c.h_cap = std::max<int64_t>(nr + nr / 2, 1024);
@@ -7898,13 +7927,13 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
         c.d_cap = c.h_cap;
         ck(cudaMalloc(&c.d_rrow, sizeof(int32_t) * (size_t) c.d_cap), "chunk cpu rrow");
     }
-    if (n > c.actq_cap) {
-        c.actq.reset(new cpu::ActQ[(size_t) n]);
-        c.actq_cap = n;
+    if (nu > c.actq_cap) {
+        c.actq.reset(new cpu::ActQ[(size_t) nu]);
+        c.actq_cap = nu;
     }
-    const size_t nf = im.nact_multi_act.size() + 1;   // + one slot for a format outside the list (as nact_slot_n's im.nact)
-    if (c.nact.size() < (size_t) n * nf * cpu::kNativeActBytes) c.nact.resize((size_t) n * nf * cpu::kNativeActBytes);
-    c.act_done.assign((size_t) n * nf, 0);
+    const size_t nf = im.nact_multi_act.size() + 1;
+    if (c.nact.size() < (size_t) nu * nf * cpu::kNativeActBytes) c.nact.resize((size_t) nu * nf * cpu::kNativeActBytes);
+    c.act_done.assign((size_t) nu * nf, 0);
     if (c.jobs.size() < (size_t) nr) c.jobs.resize((size_t) nr);
     c.status.store(0);
     c.pending = true;
@@ -7913,18 +7942,39 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
     c.entries += nr;
     c.gb += took / 1e9;
     const float* x_src = x_host;
+    bool compact_x = false;
     if (!x_src) {
-        if (n > c.h_x_cap) {
-            if (c.h_x) cudaFreeHost(c.h_x);
-            c.h_x_cap = std::max<int64_t>(n, 256);
-            ck(cudaMallocHost((void**) &c.h_x, (size_t) c.h_x_cap * (size_t) H * 4), "chunk cpu x");
+        if (nu * 2 < n) {
+            if (nu > c.h_x_cap) {
+                if (c.h_x) cudaFreeHost(c.h_x);
+                c.h_x_cap = std::max<int64_t>(nu + nu / 2, 256);
+                ck(cudaHostAlloc((void**) &c.h_x, (size_t) c.h_x_cap * (size_t) H * 4, cudaHostAllocMapped), "chunk cpu x");
+                ck(cudaHostGetDevicePointer((void**) &c.h_x_dev, c.h_x, 0), "chunk cpu x dev");
+            }
+            if (nu > c.d_utok_cap) {
+                if (c.d_utok) cudaFree(c.d_utok);
+                c.d_utok_cap = std::max<int64_t>(nu + nu / 2, 256);
+                ck(cudaMalloc(&c.d_utok, sizeof(int32_t) * (size_t) c.d_utok_cap), "chunk cpu utok");
+            }
+            ck(cudaMemcpyAsync(c.d_utok, c.utok.data(), sizeof(int32_t) * (size_t) nu, cudaMemcpyHostToDevice, gp.s), "chunk cpu utok h2d");
+            strata::kernels::gather_rows_f32(x_dev, c.h_x_dev, c.d_utok, nu, H, gp.s);
+            ck(cudaStreamSynchronize(gp.s), "chunk cpu x gather");
+            x_src = c.h_x;
+            compact_x = true;
+        } else {
+            if (n > c.h_x_cap) {
+                if (c.h_x) cudaFreeHost(c.h_x);
+                c.h_x_cap = std::max<int64_t>(n, 256);
+                ck(cudaHostAlloc((void**) &c.h_x, (size_t) c.h_x_cap * (size_t) H * 4, cudaHostAllocMapped), "chunk cpu x");
+                ck(cudaHostGetDevicePointer((void**) &c.h_x_dev, c.h_x, 0), "chunk cpu x dev");
+            }
+            ck(cudaMemcpy(c.h_x, x_dev, (size_t) n * (size_t) H * 4, cudaMemcpyDeviceToHost), "chunk cpu x d2h");
+            x_src = c.h_x;
         }
-        ck(cudaMemcpy(c.h_x, x_dev, (size_t) n * (size_t) H * 4, cudaMemcpyDeviceToHost), "chunk cpu x d2h");
-        x_src = c.h_x;
     }
-    c.th = std::thread([&im, &c, &gp, layer, n, x_src, H, nf]() {
+    c.th = std::thread([&im, &c, &gp, layer, nu, x_src, compact_x, H, nf]() {
         const double t0 = now_ms();
-        std::vector<char> q2_done((size_t) n, 0);
+        std::vector<char> q2_done((size_t) nu, 0);
         int nj = 0;
         for (size_t u = 0; u < c.ue.size(); ++u) {
             const int32_t e = c.ue[u];
@@ -7944,7 +7994,8 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
                     for (int t = 0; t < cpu::MAXT; ++t) { jb->nact[t] = nullptr; jb->out[t] = nullptr; jb->act[t] = nullptr; }
                 }
                 const int32_t tt = c.ent_tok[(size_t) q];
-                const float* xt = x_src + (size_t) tt * (size_t) H;
+                const int32_t xrow = compact_x ? tt : c.utok[(size_t) tt];
+                const float* xt = x_src + (size_t) xrow * (size_t) H;
                 if (q2) {
                     if (!q2_done[(size_t) tt]) { cpu::act_quant_any(xt, (int) fc.n_embd, c.actq[(size_t) tt]); q2_done[(size_t) tt] = 1; }
                     jb->act[jb->nt] = &c.actq[(size_t) tt];
@@ -8017,17 +8068,28 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
     if (!gp.lra) gp.lra.reset(new Gpu::LayerRA());
     Gpu::LayerRA& ra = *gp.lra;
     layer_ra_stop(gp);
-    if (!gp.c_ready || !gp.c_bounce[0] || !gp.c_bounce[1] || gp.c_bhalf <= 0 || !im.blobs) return false;
-    const int64_t NX = im.g.n_experts, NE = (int64_t) n * im.g.top_k;
-    std::vector<char> seen((size_t) NX, 0);
-    std::vector<std::pair<int, int32_t>> fe;   // (class, expert): the passes run in ascending class order
-    for (int64_t j = 0; j < NE; ++j) {
-        const int32_t e = ids[j];
-        if (e < 0 || e >= NX || seen[(size_t) e] || (rmask && rmask[e])) continue;
-        seen[(size_t) e] = 1;
-        if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;
-        if (gp.arena.ptr(layer, e)) continue;
-        fe.push_back({ im.g.cls(layer, e), e });
+    if (!gp.c_bounce[0] || !gp.c_bounce[1] || gp.c_bhalf <= 0 || !im.blobs) return false;
+    const int64_t NX = im.g.n_experts;
+    std::vector<std::pair<int, int32_t>> fe;
+    if (ids) {
+        const int64_t NE = (int64_t) n * im.g.top_k;
+        std::vector<char> seen((size_t) NX, 0);
+        for (int64_t j = 0; j < NE; ++j) {
+            const int32_t e = ids[j];
+            if (e < 0 || e >= NX || seen[(size_t) e] || (rmask && rmask[e])) continue;
+            seen[(size_t) e] = 1;
+            if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;
+            if (gp.arena.ptr(layer, e)) continue;
+            fe.push_back({ im.g.cls(layer, e), e });
+        }
+    } else {
+        for (int64_t e = 0; e < NX; ++e) {
+            if (rmask && rmask[e]) continue;
+            if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;
+            if (gp.arena.ptr(layer, e)) continue;
+            if (gp.rchunk && gp.remote && gp.remote->s && gp.remote->s->holds[(size_t) (layer * NX + e)]) continue;
+            fe.push_back({ im.g.cls(layer, e), (int32_t) e });
+        }
     }
     if (fe.empty()) return false;
     std::sort(fe.begin(), fe.end());
@@ -8038,11 +8100,11 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
     ra.gb = 0;
     int r = 0;
     int64_t off = 0;
-    for (const auto& ce : fe) {   // pack the blobs into the two halves, 4 KiB aligned (O_DIRECT reads land there)
+    for (const auto& ce : fe) {
         const int64_t bl = im.bl[(size_t) ce.first], b = (bl + 4095) & ~(int64_t) 4095;
-        if (b > gp.c_bhalf) return false;
+        if (b > gp.c_bhalf) break;
         if (off + b > gp.c_bhalf) {
-            if (++r == 2) return false;   // the layer's file tier does not fit: the per-pass reader takes it
+            if (++r == 2) break;
             off = 0;
         }
         ra.idx[(size_t) ce.second] = (int32_t) ra.ex.size();
@@ -8052,8 +8114,8 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
         ra.gb += (double) bl / 1e9;
         off += b;
     }
-    // the previous layer's DMAs (and an earlier per-pass reader's) may still read the bounce: let them finish
-    ck(cudaStreamSynchronize(gp.s_cp), "layer ra: bounce free");
+    if (ra.ex.empty()) return false;
+    if (gp.s_cp) ck(cudaStreamSynchronize(gp.s_cp), "layer ra: bounce free");
     const size_t nb = ra.ex.size();
     static const int threads = std::getenv("STRATA_WAVE_THREADS") ? std::max(1, std::min(64, std::atoi(std::getenv("STRATA_WAVE_THREADS")))) : 32;
     static const size_t P = (size_t) (std::getenv("STRATA_WAVE_PARTS") ? std::max(1, std::min(16, std::atoi(std::getenv("STRATA_WAVE_PARTS")))) : 8);
@@ -8070,7 +8132,7 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
     const int nth = (int) std::min<size_t>((size_t) threads, nb * P);
     for (int k = 0; k < nth; ++k)
         ra.th.emplace_back([&im, &ra, layer, nb]() {
-            for (size_t x; (x = ra.next.fetch_add(1)) < nb * P;) {   // parts in blob order: the first pass's blobs first
+            for (size_t x; (x = ra.next.fetch_add(1)) < nb * P;) {
                 const size_t q = x / P;
                 if (wave_buffered() && P == 1) im.blobs->read(layer, ra.ex[q], ra.ptr[q]);
                 else im.blobs->read_part_cap(layer, ra.ex[q], (int) (x % P), (int) P, ra.ptr[q], ra.cap[q]);
@@ -8156,7 +8218,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         const int64_t stage_max = std::max<int64_t>((int64_t) (mib ? std::atoll(mib) : 1024) * 1048576, im.blob);
         gp.c_half = stage_max;
         if (!mib && keep_tight_on() && gp.cache && !im.cfg.no_cache && gp.cache->resident() > 0) {
-            const int64_t tight_mib = n <= 512 ? 256 : n <= 2048 ? 384 : 512;
+            const int64_t tight_mib = n <= 64 ? 64 : n <= 384 ? 128 : n <= 512 ? 256 : n <= 2048 ? 384 : 512;
             gp.c_half = std::min(gp.c_half, std::max<int64_t>(tight_mib * 1048576, im.blob));
         }
         // The stage is a SPEED knob (how many file-tier blobs a chunk streams per wave), not a requirement: size it
@@ -8425,7 +8487,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 size_t fr = 0, tot = 0;
                 cudaMemGetInfo(&fr, &tot);
                 const bool tight_tc = keep_tight_on() && gp.cache && !im.cfg.no_cache && gp.cache->resident() > 0;
-                const size_t keep = tight_tc ? ((size_t) 512 << 20) : ((size_t) 2 << 30);
+                const size_t keep = tight_tc ? ((size_t) (n <= 384 ? 256 : 512) << 20) : ((size_t) 2 << 30);
                 size_t got = fr > keep ? std::min(std::min(want, tc_cap), fr - keep) : 0;
                 got = got / MP.SL2 * MP.SL2;
                 if (got >= MP.SL2 && cudaMalloc(&gp.m_tc, got) == cudaSuccess) gp.m_tc_cap = got;
@@ -8612,15 +8674,13 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         g_pf.dmas += (int64_t) nF;
         if (pf_slab < 0) ++g_pf.off;
     }
-    // layer read-ahead: this pass's file-tier blobs were all read (or are being read) by layer_ra_start?
     Gpu::LayerRA* rap = gp.lra.get();
-    bool use_ra = false;
+    size_t ra_n = 0;
     if (nF && pf_slab < 0 && rap && rap->layer == layer) {
-        Gpu::LayerRA& ra = *rap;
-        use_ra = true;
-        for (size_t k = 0; k < nF && use_ra; ++k) use_ra = ra.idx[(size_t) order[2][k]] >= 0;
-        if (!use_ra) layer_ra_stop(gp);   // a blob it does not have: the per-pass reader for the rest of the layer
+        while (ra_n < nF && rap->idx[(size_t) order[2][ra_n]] >= 0) ++ra_n;
+        if (ra_n == 0) layer_ra_stop(gp);
     }
+    const bool use_ra = ra_n > 0;
     bool use_p2p = false;
 #ifdef STRATA_XOLP2P
     Gpu::P2PLayer* p2l = gp.p2pl.get();
@@ -8635,13 +8695,16 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     // bounce slots 4 KiB apart (the halves are page-aligned): a whole-blob or part read lands in place (wave_buffered)
     const int64_t BLA = (BL + 4095) & ~(int64_t) 4095;
     const size_t slots_half = (size_t) std::max<int64_t>(1, gp.c_bhalf / BLA), cap = 2 * slots_half;
-    auto slot_ptr = [&](size_t k) { return gp.c_bounce[(k % cap) / slots_half] + ((k % cap) % slots_half) * (size_t) BLA; };
-    std::vector<std::atomic<int>> ready(nF), pdone(nF);   // pdone: parts of a blob read (STRATA_WAVE_PARTS)
+    auto slot_ptr = [&](size_t k) {
+        const size_t s = (k - ra_n) % cap;
+        return gp.c_bounce[s / slots_half] + (s % slots_half) * (size_t) BLA;
+    };
+    std::vector<std::atomic<int>> ready(nF), pdone(nF);
     for (auto& r : ready) r.store(0, std::memory_order_relaxed);
     for (auto& r : pdone) r.store(0, std::memory_order_relaxed);
     std::atomic<size_t> rnext{0}, rdone{0};
     std::atomic<double> t_rd_last{0};
-    size_t wave_end = 0;   // reads issued for file blobs [0, wave_end)
+    size_t wave_end = ra_n;
     std::vector<std::thread> readers;
     double t_file = 0, t_rd0 = 0;
     auto start_wave = [&]() {   // the next `cap` file blobs (their slots must be free: the caller made sure)
@@ -8674,7 +8737,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                     if (P == 1 || pdone[q].fetch_add(1, std::memory_order_acq_rel) + 1 == (int) P) {   // the blob's last part
                         ready[q].store(1, std::memory_order_release);
                         ready[q].notify_one();
-                        if (prof && rdone.fetch_add(1) + 1 == nF) t_rd_last.store(now_ms());
+                        if (prof && rdone.fetch_add(1) + 1 == nF - ra_n) t_rd_last.store(now_ms());
                     }
                 }
             });
@@ -8742,7 +8805,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 continue;
             }
 #endif
-            else if (use_ra) {
+            else if (i - nA < ra_n) {
                 Gpu::LayerRA& ra = *rap;
                 const int32_t q = ra.idx[(size_t) order[2][i - nA]];
                 if (!ra.ready[(size_t) q].load(std::memory_order_acquire)) {
@@ -8753,10 +8816,12 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 src = ra.ptr[(size_t) q];
             } else {
                 const size_t k = i - nA;
-                if (k >= wave_end) {   // a new wave reuses the slots: every DMA out of them must be done first
+                if (k >= wave_end) {
+                    if (rap && rap->layer == layer) layer_ra_stop(gp);
                     const double tw = now_ms();
                     ck(cudaStreamSynchronize(gp.s_cp), "wave");
                     if (prof) g_cprof.wait_copied += now_ms() - tw;
+                    if (t_rd0 == 0) t_rd0 = now_ms();
                     start_wave();
                 }
                 if (!ready[k].load(std::memory_order_acquire)) {
@@ -8790,10 +8855,10 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     }
     for (auto& t : readers) t.join();
     const int64_t n_file = (int64_t) nF;
-    if (prof && nF && pf_slab < 0 && !use_ra) {
+    if (prof && nF > ra_n && pf_slab < 0 && !use_p2p && t_rd0 > 0) {
         g_cprof.file_rd += now_ms() - t_rd0;
         g_cprof.rd_busy += t_rd_last.load() - t_rd0;
-        g_cprof.file_gb += (double) nF * (double) BL / 1e9;
+        g_cprof.file_gb += (double) (nF - ra_n) * (double) BL / 1e9;
     }
 
     // ---- chunk_prestage: the next routed layer's arena experts stream in while this layer computes and the caller
@@ -8961,10 +9026,13 @@ bool chunk_classes(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     // the layer's whole file tier starts streaming now (all class passes); off with a prefetch slab or STRATA_LAYER_RA=0
     bool p2pl = false;
 #ifdef STRATA_XOLP2P
-    p2pl = !im.cstage && p2p_layer_start(im, layer, n, ids, skip);   // STRATA_P2P_PROMPT: NVMe -> VRAM instead
+    p2pl = !im.cstage && p2p_layer_start(im, layer, n, ids, skip);
+    if (p2pl) layer_ra_stop(*im.gpu);
 #endif
-    if (!p2pl && layer_ra_on() && !im.cstage)
-        layer_ra_start(im, layer, n, ids, skip);
+    if (!p2pl && layer_ra_on() && !im.cstage) {
+        if (!(im.gpu->lra && im.gpu->lra->layer == layer))
+            layer_ra_start(im, layer, n, ids, skip);
+    }
     for (size_t i = 0; i < cl.size(); ++i)
         if (!gpu_run_chunk(im, layer, n, ids, w, x, out, out_dev, cl[i], i == 0, i + 1 == cl.size(), x_dev)) {
             layer_ra_stop(*im.gpu);
@@ -9435,8 +9503,9 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
         err = "shrink_cache_for: cudaSetDevice failed"; return -1;
     }
     strata::core::ExpertCache& c = *im_->gpu->cache;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "shrink_cache_for: device failed"; return -1; }
     size_t fr = 0, tot = 0;
+    if (!fixed && cudaMemGetInfo(&fr, &tot) == cudaSuccess && need_bytes - (int64_t) fr <= 0) return 0;
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "shrink_cache_for: device failed"; return -1; }
     if (!fixed && cudaMemGetInfo(&fr, &tot) != cudaSuccess) { err = "shrink_cache_for: cudaMemGetInfo failed"; return -1; }
     const int64_t deficit = fixed ? need_bytes : need_bytes - (int64_t) fr;
     if (deficit <= 0) return 0;
@@ -9684,6 +9753,7 @@ void Ds41MoeTier::release_chunk() {
         g_pf = ChunkPfProf{};
     }
     Gpu& gp = *im_->gpu;
+    layer_ra_stop(gp);
     if (gp.s) cudaStreamSynchronize(gp.s);
     if (gp.s_cp) cudaStreamSynchronize(gp.s_cp);
     // The DEVICE buffers go back (the deferred VRAM seed wants the memory).  The PINNED landing pads (c_bounce,
@@ -9757,10 +9827,30 @@ bool Ds41MoeTier::run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const
 
 bool Ds41MoeTier::chunk_xdev_ok() const {
 #if defined(DS4_MOE_CUDA)
-    // the remote helper cards (RemoteScope, STRATA_DS41_REMOTE) take host rows: those runs keep run_chunk_dev
     return im_->inited && im_->gpu && !im_->cfg.cpu_only && !im_->remote && !im_->gpu->remote && !im_->gpu->rchunk;
 #else
     return false;
+#endif
+}
+
+void Ds41MoeTier::prefetch_chunk_file(int64_t layer, int n) {
+#if defined(DS4_MOE_CUDA)
+    static const int ahead_min = std::getenv("XOLOTL_LAYER_RA_AHEAD_MIN") ? std::atoi(std::getenv("XOLOTL_LAYER_RA_AHEAD_MIN")) : 2048;
+    if (ahead_min <= 0 || n < ahead_min) return;
+    if (!im_->inited || !im_->gpu || im_->cfg.cpu_only || !im_->blobs || !im_->g.routed(layer)) return;
+    if (!layer_ra_on() || im_->cstage) return;
+    Gpu& gp = *im_->gpu;
+    if (gp.lra && gp.lra->layer == layer) return;
+    if (!gp.c_bounce[0] || !gp.c_bounce[1] || gp.c_bhalf <= 0) {
+        const char* mib = std::getenv("MIMO_CHUNK_STAGE_MIB");
+        const int64_t stage_max = std::max<int64_t>((int64_t) (mib ? std::atoll(mib) : 1024) * 1048576, im_->blob);
+        if (gp.c_bhalf <= 0) gp.c_bhalf = stage_max;
+        for (int h = 0; h < 2; ++h)
+            if (!gp.c_bounce[h]) ck(cudaMallocHost((void**) &gp.c_bounce[h], (size_t) gp.c_bhalf), "c_bounce");
+    }
+    layer_ra_start(*im_, layer, 0, nullptr, nullptr);
+#else
+    (void) layer; (void) n;
 #endif
 }
 

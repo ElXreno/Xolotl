@@ -899,5 +899,83 @@ class ArchFromTokenizer(unittest.TestCase):
         self.assertEqual(right.stop_ids, {EOS})
 
 
+class DeltaGenIpcTests(unittest.TestCase):
+    def _make_engine(self, info):
+        import io
+        import threading
+        eng = server.StrataEngine.__new__(server.StrataEngine)
+        eng.info = dict(info)
+        eng.wlock = threading.Lock()
+        eng.cancel_owner_lock = threading.Lock()
+        eng._batch_cancel_enabled = True
+        eng._ipc_last_ids = ()
+        eng.gen = 1
+        eng.sleeping = False
+        eng.batch = 0
+        eng.silence_s = 10.0
+        eng.can_stop = True
+        eng._running_cancel = None
+        buf = io.StringIO()
+
+        class _Proc:
+            def __init__(self, s):
+                self.stdin = s
+            def poll(self):
+                return None
+
+        eng.proc = _Proc(buf)
+        eng.alive = lambda: True
+        return eng, buf
+
+    def test_solo_delta_gen_and_duplicate_and_unrelated(self):
+        eng, buf = self._make_engine({"delta_gen": 1})
+        base = list(range(100, 600))
+        eng._send_prompt("GEN 64 temperature=0.7", base)
+        eng._send_prompt("GEN 64 temperature=0.7", base + [901, 902, 903])
+        eng._send_prompt("GEN 64 temperature=0.7", base + [901, 902, 903])
+        eng._send_prompt("GENI 32 /tmp/emb.bin", base + [901, 902, 903, 904])
+        eng._send_prompt("GEN 16", list(range(5000, 5050)))
+
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertNotIn("prefix=", lines[0])
+        self.assertTrue(lines[0].endswith(",".join(map(str, base))))
+        self.assertEqual(lines[1], "GEN 64 temperature=0.7 prefix=500 901,902,903")
+        self.assertEqual(lines[2], "GEN 64 temperature=0.7 prefix=502 903")
+        self.assertEqual(lines[3], "GENI 32 /tmp/emb.bin prefix=503 904")
+        self.assertEqual(lines[4], "GEN 16 " + ",".join(map(str, range(5000, 5050))))
+
+    def test_delta_gen_disabled_sends_full_csv(self):
+        eng, buf = self._make_engine({})
+        base = list(range(100, 200))
+        eng._send_prompt("GEN 32", base)
+        eng._send_prompt("GEN 32", base + [999])
+        lines = buf.getvalue().splitlines()
+        self.assertNotIn("prefix=", lines[0])
+        self.assertNotIn("prefix=", lines[1])
+        self.assertTrue(lines[1].endswith(",999"))
+
+    def test_batched_bgen_with_cancel_epoch_and_restart_reset(self):
+        import threading
+        eng, buf = self._make_engine({"delta_gen": 1, "batch_cancel_epoch": 1, "batch_pinned": 1})
+        base = list(range(10, 210))
+        c1 = threading.Event()
+        c2 = threading.Event()
+        eng._send_owned_batch("BGEN 0 128 temperature=0.6", c1, 0, 1, prompt_ids=base)
+        eng._send_owned_batch("BGEN 1 128 temperature=0.6", c2, 1, 1, prompt_ids=base + [777, 888])
+        eng.gen += 1
+        eng._ipc_last_ids = ()
+        c3 = threading.Event()
+        eng._send_owned_batch("BGEN 0 128", c3, 0, 2, prompt_ids=base + [777, 888])
+
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("cancel_epoch=1", lines[0])
+        self.assertNotIn("prefix=", lines[0])
+        self.assertEqual(lines[1], "BGEN 1 128 cancel_epoch=2 temperature=0.6 prefix=200 777,888")
+        self.assertIn("cancel_epoch=3", lines[2])
+        self.assertNotIn("prefix=", lines[2])
+
+
 if __name__ == "__main__":
     unittest.main()

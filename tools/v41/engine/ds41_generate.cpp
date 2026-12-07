@@ -174,9 +174,21 @@ struct Args {
 
 std::vector<int> parse_csv(const std::string & s) {
     std::vector<int> v;
-    std::stringstream ss(s);
-    std::string x;
-    while (std::getline(ss, x, ',')) if (!x.empty()) v.push_back(std::atoi(x.c_str()));
+    v.reserve(s.size() / 4 + 1);
+    const char * p = s.c_str();
+    const char * end = p + s.size();
+    while (p < end) {
+        while (p < end && *p == ',') ++p;
+        if (p >= end) break;
+        char * nxt = nullptr;
+        const long val = std::strtol(p, &nxt, 10);
+        if (nxt == p) {
+            while (p < end && *p != ',') ++p;
+            continue;
+        }
+        v.push_back((int) val);
+        p = nxt;
+    }
     return v;
 }
 
@@ -1416,7 +1428,7 @@ int main(int argc, char ** argv) {
         // pass is ONE tier call too, but it ran without the prefetch before and still does (a separate experiment).
         static const int d3_pf = std::getenv("STRATA_D3_PF") ? std::atoi(std::getenv("STRATA_D3_PF")) : 1;
         static const bool passv_fpred = std::getenv("STRATA_PASSV_FPRED") && std::getenv("STRATA_PASSV_FPRED")[0] == '1';
-        constexpr int kD3PfRows = 8;
+        constexpr int kD3PfRows = Ds41MoeTier::kMaxMulti;
         static_assert(kD3PfRows <= Ds41MoeTier::kMaxMulti, "the prefetch is consumed by ONE tier call per layer");
         bool pv_pred_ready = false;
         auto pv_layer = [&](int l) -> bool {
@@ -2132,7 +2144,8 @@ int main(int argc, char ** argv) {
                         }
                     }
                     if (d0 >= B) return true;
-                    for (int s = d0; s < B; s += SB) {   // sub-batches in order: the layer's KV state advances as today
+                    if (!mc.cpu_only && B - d0 >= 2048 && piece >= B - d0) cur_tier->prefetch_chunk_file(l, B - d0);
+                    for (int s = d0; s < B; s += SB) {
                         const int sn = std::min(SB, B - s);
                         if (!cur_dense->attn_router_span(l, s, sn)) { ferr = cur_dense->last_error(); return false; }
                     }
@@ -2633,8 +2646,8 @@ int main(int argc, char ** argv) {
 #endif
         std::unique_ptr<Q36Vocabulary> grammar_vocab;
         if (pool_on) std::printf(" conversation_cache_mib=%d conversation_cache_slots=%d", a.conv_mib, a.conv_slots);
-        if (NS > 0) std::printf(" batch_slots=%d slot_cache=1", NS);   // serve/server.py: the slot protocol (generate_batched)
-        std::printf("\n");
+        if (NS > 0) std::printf(" batch_slots=%d slot_cache=1", NS);
+        std::printf(" delta_gen=1\n");
         if (pool_on) std::fprintf(stderr, "serve: conversation pool %d MiB, %d slots, records >= %d tokens\n", a.conv_mib,
                                   a.conv_slots, std::max(1, park_min));
         if (pool_on) std::fprintf(stderr, "serve: conversation pool store: %s\n", pool.kind());
@@ -2664,6 +2677,7 @@ int main(int argc, char ** argv) {
         // tail.  Same rule as the partial unpark, which is why 16 is the ceiling.
         static const int rewind_gap = std::getenv("STRATA_SERVE_REWIND_GAP") ? std::atoi(std::getenv("STRATA_SERVE_REWIND_GAP")) : 16;
         std::string line;
+        std::vector<int> ipc_last_ids;
         bool previous_vision = false;
         // ---- batch slots (--batch-slots N; the protocol is at the top of this file).  Slot s's conversation is a Conv
         // (what the request path calls hist / live_id / snap_len / ..: those locals belong to the slot the request on
@@ -3230,7 +3244,7 @@ int main(int argc, char ** argv) {
                 const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
                 char * e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
-                if (b < 0 || b >= NS || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+                if (b < 0 || b >= NS || mn < 1 || e2 == e1) {
                     std::printf("ERR BGEN: no such free slot (--batch-slots %d) or a bad max_new\n", NS);
                     std::fflush(stdout);
                     continue;
@@ -3239,32 +3253,24 @@ int main(int argc, char ** argv) {
                 admit_max = mn;
                 line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
             }
-            dense.clear_vision();
-            if (previous_vision && !pool_on) {   // the single park: token-only reuse, an image prompt is never continued
-                hist.clear();
-                live_id.clear();
-                snap_len = -1;
-                previous_vision = false;
-            }
-            // GENI = GEN with an image-embedding file: GENI <max_new> [k=v ..] <embeddings file> <ids csv> (the file
-            // holds one strata-vision record per image, in prompt order; the engine lands them on the image_token runs).
             const bool geni = line.rfind("GENI ", 0) == 0;
             if (!geni && line.rfind("GEN ", 0) != 0) { std::printf("ERR unsupported command\n"); std::fflush(stdout); continue; }
             std::istringstream ss(line);
             std::string w, csv, emb_file;
             int max_new = 0, tk = 0;
+            int64_t req_prefix = -1;
             std::string grammar_path, grammar_prefix, grammar_after;
             Q36Grammar grammar;
             float temp = a.temp, top_p = 1.0f, min_p = 0.0f;
-            bool req_seeded = false;   // seed=N: the generator restarts at N (else it goes on from the last request's draws)
+            bool req_seeded = false;
             uint64_t req_seed = 0;
             float req_rb = cfg_route_bias, req_rbf = cfg_route_bias_file, req_rbr = cfg_route_bias_remote;
             int req_rprot = cfg_rprot, req_rpool = cfg_rpool;
-            std::vector<uint64_t> req_img_keys;   // img_keys=<hex>,<hex>.. (GENI): the server's key per picture, in prompt order
+            std::vector<uint64_t> req_img_keys;
             ss >> w >> max_new;
             while (ss >> w) {
                 const size_t eq = w.find('=');
-                if (eq == std::string::npos) {   // the two positionals: GENI's embeddings file then the csv (GEN: just the csv)
+                if (eq == std::string::npos) {
                     if (geni && emb_file.empty()) emb_file = w; else csv = w;
                     continue;
                 }
@@ -3272,11 +3278,12 @@ int main(int argc, char ** argv) {
                 if (k == "grammar") grammar_path = v;
                 else if (k == "grammar_after") grammar_after = v;
                 else if (k == "grammar_prefix") grammar_prefix = v;
+                else if (k == "prefix") req_prefix = std::atoll(v.c_str());
                 else if (k == "temperature") temp = (float) std::atof(v.c_str());
                 else if (k == "top_p") top_p = (float) std::atof(v.c_str());
                 else if (k == "top_k") tk = std::atoi(v.c_str());
                 else if (k == "min_p") min_p = (float) std::atof(v.c_str());
-                else if (k == "seed") { req_seed = (uint64_t) std::atoll(v.c_str()); rng.seed(req_seed); req_seeded = true; }
+                else if (k == "seed") { req_seed = (uint64_t) std::atoll(v.c_str()); req_seeded = true; }
                 else if (k == "route_bias") req_rb = std::max(0.0f, (float) std::atof(v.c_str()));
                 else if (k == "route_bias_file") req_rbf = std::max(0.0f, (float) std::atof(v.c_str()));
                 else if (k == "route_bias_remote") req_rbr = std::max(0.0f, (float) std::atof(v.c_str()));
@@ -3293,8 +3300,34 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
-            // a changed bias is applied again just before the decode: a repeated prompt (regenerate) runs no prompt pass,
-            // and the passes are what turn the decode bias on - without this it decoded with the previous request's
+            if (req_prefix < -1 || (req_prefix >= 0 && req_prefix > (int64_t) ipc_last_ids.size())) {
+                std::printf("ERR bad prefix\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<int> tail_ids = csv.empty() ? std::vector<int>() : parse_csv(csv);
+            std::vector<int> ids;
+            if (req_prefix > 0) {
+                ids.reserve((size_t) req_prefix + tail_ids.size());
+                ids.insert(ids.end(), ipc_last_ids.begin(), ipc_last_ids.begin() + (size_t) req_prefix);
+                ids.insert(ids.end(), tail_ids.begin(), tail_ids.end());
+            } else {
+                ids = std::move(tail_ids);
+            }
+            if (!ids.empty()) ipc_last_ids = ids;
+            if (admit >= 0 && bs[(size_t) admit].active) {
+                std::printf("ERR BGEN: no such free slot (--batch-slots %d) or a bad max_new\n", NS);
+                std::fflush(stdout);
+                continue;
+            }
+            if (req_seeded) rng.seed(req_seed);
+            dense.clear_vision();
+            if (previous_vision && !pool_on) {
+                hist.clear();
+                live_id.clear();
+                snap_len = -1;
+                previous_vision = false;
+            }
             bool bias_changed = false;
             if (req_rb != a.route_bias || req_rbf != a.route_bias_file || req_rbr != a.route_bias_remote) {
                 a.route_bias = req_rb;
@@ -3310,14 +3343,11 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "serve: smart routing: exact top %d always kept, picks inside the exact top %d%s\n",
                              req_rprot, req_rpool, (req_rprot == 0 && req_rpool == 0) ? " (off: the flat bias)" : "");
             }
-            // a sampled request's settings and seed in the log (the server sends a seed with every request, a new one when
-            // the client gives none: "seed": N repeats a turn on the same build, prompt and routing)
             if (temp > 0.0f) {
                 const std::string seed_s = req_seeded ? std::to_string((unsigned long long) req_seed) : "none (the running generator)";
                 std::fprintf(stderr, "serve: sampling temperature %.2f, top_k %d, top_p %.2f, min_p %.2f, seed %s\n", temp, tk,
                              top_p, min_p, seed_s.c_str());
             }
-            std::vector<int> ids = csv.empty() ? std::vector<int>() : parse_csv(csv);
             if (ids.empty()) { std::printf("ERR empty prompt\n"); std::fflush(stdout); continue; }
             if ((int64_t) ids.size() + std::max(0, max_new) > ctxv) {
                 std::printf("ERR prompt (%zu) + max tokens (%d) exceed the context (%d)\n", ids.size(), max_new, ctxv);
@@ -3862,11 +3892,14 @@ int main(int argc, char ** argv) {
             static const bool keep_tight_env = std::getenv("STRATA_SERVE_KEEP_TIGHT") && std::atoi(std::getenv("STRATA_SERVE_KEEP_TIGHT")) != 0;
             const bool keep_tight = keep_tight_env && wide;
             auto tight_base_bytes = [](int cols, double gn) {
-                const double stage_gib = cols <= 512 ? 0.50 : cols <= 2048 ? 0.75 : 1.00;
+                const double stage_gib = cols <= 64 ? 0.125 : cols <= 384 ? 0.25 : cols <= 512 ? 0.50 : cols <= 2048 ? 0.75 : 1.00;
                 const double mmq_gib = 0.65 * std::min(1.0, (double) cols / 2048.0);
-                const double tc_gib = 0.50 * stage_gib;
-                const double oh_gib = 0.35;
+                const double tc_gib = 0.55 * stage_gib;
+                const double oh_gib = cols <= 64 ? 0.12 : cols <= 384 ? 0.20 : 0.35;
                 return (stage_gib + mmq_gib + tc_gib + oh_gib) * 1073741824.0 + gn;
+            };
+            auto batch_margin_gib = [&](int cols, bool tight) {
+                return (tight && cols <= 384) ? std::min<double>(a.vram_margin_gib, 0.45) : a.vram_margin_gib;
             };
             bool kept = false;
             if (Ds41MoeTier::keep_cache_mode() && !by_step && dh >= 2 && !(defer_vram && cache_open))
@@ -3882,7 +3915,7 @@ int main(int argc, char ** argv) {
                     const double loop_mib = dense.loop_on() ? 0.16 : 0.0;
                     const double need = (keep_tight ? (tight_base_bytes(dh, g_need_k) + (0.60 + loop_mib) * 1048576.0 * (double) std::min(dh, PB))
                                                     : (4.3 * 1073741824.0 + (0.95 + loop_mib) * 1048576.0 * (double) std::min(dh, PB))) +
-                                        a.vram_margin_gib * 1073741824.0 - keep_short * 1048576.0;
+                                        batch_margin_gib(dh, keep_tight) * 1073741824.0 - keep_short * 1048576.0;
                     // STRATA_SERVE_KEEP_FIXED=1 (opt-in): the borrow follows from the batch alone - the width's need below
                     // (both terms + one segment) less the margin, plus STRATA_SERVE_KEEP_PAD_GIB (default 1.5) for what
                     // the decode's own buffers took of the margin since the seed (0.5-1.3 GiB on GSQ, 2026-10-28).  Sized
@@ -4150,7 +4183,7 @@ int main(int argc, char ** argv) {
                 const double gib_g = wide_cols ? 4.3 : 2.5;
                 auto fit_cap = [&](size_t fb) {
                     if (tight_cols) {
-                        room = (double) fb - a.vram_margin_gib * 1073741824.0 - tight_base_bytes(dh, g_need);
+                        room = (double) fb - batch_margin_gib(dh, true) * 1073741824.0 - tight_base_bytes(dh, g_need);
                         fit_line = fit_g = (int) std::max<int64_t>(2, (int64_t) (room / (mib_line * 1048576.0)));
                         return std::min(PB, std::max(SB, fit_line));
                     }
@@ -4161,11 +4194,8 @@ int main(int argc, char ** argv) {
                     return std::min(PB, std::max(SB, std::min(fit_line, fit_g)));
                 };
                 pb_cap = fit_cap(frb);
-                // keep-cache's borrow (need, above) can come up short by the time the width is taken: free VRAM moves
-                // with the desktop and the driver's own frees (2026-10-27: a 1421-token turn split 1143 + 278 and paid a
-                // second sweep of the expert tier, +4.1 s).  Borrow the rest once - both terms here, + one segment.
                 if (kept && pb_cap < dh && pb_cap < PB) {
-                    const double need2 = a.vram_margin_gib * 1073741824.0 + 64.0 * 1048576.0 +
+                    const double need2 = batch_margin_gib(dh, tight_cols) * 1073741824.0 + 64.0 * 1048576.0 +
                                          (tight_cols ? (tight_base_bytes(dh, g_need) + 0.60 * 1048576.0 * (double) dh)
                                                      : std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
                                                                 2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need));

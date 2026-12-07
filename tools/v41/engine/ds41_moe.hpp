@@ -612,6 +612,7 @@ public:
     bool run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const float* w, const float* x_dev, void* out_dev);
     /// run_chunk_xdev can run: a GPU tier without a remote helper card.
     bool chunk_xdev_ok() const;
+    void prefetch_chunk_file(int64_t layer, int n);
     /// The arena alone from a routing profile (the order `seed_from_routes` would give it, incl. arena_skip_resident),
     /// WITHOUT opening the VRAM cache - so prompt chunks can run first and `release_chunk` can give their buffers back
     /// before the cache takes the VRAM.  A later `seed_from_routes` keeps this arena and only seeds the cache.

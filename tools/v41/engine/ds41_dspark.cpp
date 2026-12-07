@@ -18,9 +18,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <thread>
 
 using namespace strata;
@@ -274,19 +277,185 @@ bool Ds41DSpark::Impl::load(std::string & e) {
             });
         for (auto & x : th) x.join();
     }
+    struct CopyTeam {
+        std::mutex mu;
+        std::condition_variable cv_go, cv_done;
+        std::function<void(int, int)> fn;
+        int gen = 0, active = 0, nth = 0;
+        bool stop = false;
+        std::vector<std::thread> th;
+        void start(int n) {
+            nth = n;
+            if (nth <= 1) return;
+            th.reserve((size_t) nth);
+            for (int i = 0; i < nth; ++i)
+                th.emplace_back([this, i]() {
+                    int seen = 0;
+                    for (;;) {
+                        std::function<void(int, int)> task;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_go.wait(lk, [&]() { return stop || gen != seen; });
+                            if (stop) return;
+                            seen = gen;
+                            task = fn;
+                        }
+                        task(i, nth);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (--active == 0) cv_done.notify_one();
+                        }
+                    }
+                });
+        }
+        void run(std::function<void(int, int)> f) {
+            if (nth <= 1) { f(0, 1); return; }
+            std::unique_lock<std::mutex> lk(mu);
+            fn = std::move(f);
+            active = nth;
+            ++gen;
+            cv_go.notify_all();
+            cv_done.wait(lk, [&]() { return active == 0; });
+        }
+        ~CopyTeam() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_go.notify_all();
+            for (auto & t : th) if (t.joinable()) t.join();
+        }
+    };
+    constexpr size_t kPinChunk = (size_t) 64 << 20;
+    struct PinPipe {
+        uint8_t * pin[2] = { nullptr, nullptr };
+#ifdef STRATA_ENABLE_CUDA
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ev[2] = { nullptr, nullptr };
+#endif
+        bool ev_rec[2] = { false, false };
+        bool ok = false;
+        int cur = 0;
+        void open(const void * dev_ptr) {
+#ifdef STRATA_ENABLE_CUDA
+            cudaPointerAttributes attr {};
+            if (cudaPointerGetAttributes(&attr, dev_ptr) == cudaSuccess && attr.device >= 0) cudaSetDevice(attr.device);
+            (void) cudaGetLastError();
+            if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { close(); return; }
+            for (int h = 0; h < 2; ++h) {
+                if (cudaMallocHost((void **) &pin[h], kPinChunk) != cudaSuccess) { close(); return; }
+                if (cudaEventCreateWithFlags(&ev[h], cudaEventDisableTiming) != cudaSuccess) { close(); return; }
+            }
+            ok = true;
+#else
+            (void) dev_ptr;
+#endif
+        }
+        void sync() {
+#ifdef STRATA_ENABLE_CUDA
+            if (ok && stream) cudaStreamSynchronize(stream);
+            ev_rec[0] = ev_rec[1] = false;
+#endif
+        }
+        void close() {
+#ifdef STRATA_ENABLE_CUDA
+            if (stream) {
+                if (ok) cudaStreamSynchronize(stream);
+                cudaStreamDestroy(stream);
+                stream = nullptr;
+            }
+            for (int h = 0; h < 2; ++h) {
+                if (ev[h]) { cudaEventDestroy(ev[h]); ev[h] = nullptr; }
+                if (pin[h]) { cudaFreeHost(pin[h]); pin[h] = nullptr; }
+                ev_rec[h] = false;
+            }
+            (void) cudaGetLastError();
+#endif
+            ok = false;
+        }
+        ~PinPipe() { close(); }
+    };
+    CopyTeam team;
+    PinPipe pipe;
+    if (!restored && is_gpu) {
+        pipe.open(wbase);
+        if (pipe.ok) team.start((int) std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency())));
+    }
     for (auto & s : (restored ? decltype(src) {} : src)) {
         const GgufModel & m = *s.first;
         size_t sh = 0;
         m.find(s.second->name, &sh);
         ggml_tensor * t = w[s.name];
         const void * data = m.shard(sh).tensor_data(*s.second);
-        std::vector<uint8_t> kept;   // STRATA_DSPARK_KEEP: the kept experts' / gate rows' source bytes, in order
-        if (const int sl = sliced(s.name)) {
+        const int sl = sliced(s.name);
+        if (pipe.ok && t->type == (ggml_type) s.second->type) {
+#ifdef STRATA_ENABLE_CUDA
+            if (sl == 0) {
+                const size_t nb = ggml_nbytes(t);
+                for (size_t off = 0; off < nb; off += kPinChunk) {
+                    const size_t len = std::min(kPinChunk, nb - off);
+                    const int h = pipe.cur;
+                    pipe.cur ^= 1;
+                    if (pipe.ev_rec[h]) { cudaEventSynchronize(pipe.ev[h]); pipe.ev_rec[h] = false; }
+                    if (len >= ((size_t) 1 << 20)) {
+                        team.run([&](int tid, int nt) {
+                            const size_t b0 = (len * (size_t) tid) / (size_t) nt;
+                            const size_t b1 = (len * (size_t) (tid + 1)) / (size_t) nt;
+                            if (b1 > b0) std::memcpy(pipe.pin[h] + b0, (const uint8_t *) data + off + b0, b1 - b0);
+                        });
+                    } else {
+                        std::memcpy(pipe.pin[h], (const uint8_t *) data + off, len);
+                    }
+                    if (cudaMemcpyAsync((uint8_t *) t->data + off, pipe.pin[h], len, cudaMemcpyHostToDevice, pipe.stream) != cudaSuccess ||
+                        cudaEventRecord(pipe.ev[h], pipe.stream) != cudaSuccess) {
+                        e = s.second->name + ": async upload failed";
+                        return false;
+                    }
+                    pipe.ev_rec[h] = true;
+                }
+                wbytes += ggml_nbytes(t);
+                continue;
+            }
             const ggml_type st = (ggml_type) s.second->type;
             const int64_t n0 = (int64_t) s.second->shape[0];
-            const size_t unit = sl == 1 ? ggml_row_size(st, n0) * (size_t) s.second->shape[1]   // one expert
-                              : sl == 2 ? ggml_row_size(st, n0)                                   // one gate row
-                                        : ggml_type_size(st);                                     // one bias value
+            const size_t unit = sl == 1 ? ggml_row_size(st, n0) * (size_t) s.second->shape[1]
+                              : sl == 2 ? ggml_row_size(st, n0)
+                                        : ggml_type_size(st);
+            if (sl == 3 && ggml_blck_size(st) != 1) { e = s.second->name + ": quantized gate bias"; return false; }
+            const auto & k = keep[(size_t) blk_of(s.name)];
+            if (unit > 0 && unit <= kPinChunk) {
+                const size_t per = kPinChunk / unit;
+                for (size_t u0 = 0; u0 < k.size(); u0 += per) {
+                    const size_t nu = std::min(per, k.size() - u0);
+                    const int h = pipe.cur;
+                    pipe.cur ^= 1;
+                    if (pipe.ev_rec[h]) { cudaEventSynchronize(pipe.ev[h]); pipe.ev_rec[h] = false; }
+                    team.run([&](int tid, int nt) {
+                        const size_t c0 = (nu * (size_t) tid) / (size_t) nt;
+                        const size_t c1 = (nu * (size_t) (tid + 1)) / (size_t) nt;
+                        for (size_t u = c0; u < c1; ++u)
+                            std::memcpy(pipe.pin[h] + u * unit, (const uint8_t *) data + (size_t) k[u0 + u] * unit, unit);
+                    });
+                    if (cudaMemcpyAsync((uint8_t *) t->data + u0 * unit, pipe.pin[h], nu * unit, cudaMemcpyHostToDevice, pipe.stream) != cudaSuccess ||
+                        cudaEventRecord(pipe.ev[h], pipe.stream) != cudaSuccess) {
+                        e = s.second->name + ": async upload failed";
+                        return false;
+                    }
+                    pipe.ev_rec[h] = true;
+                }
+                wbytes += ggml_nbytes(t);
+                continue;
+            }
+#endif
+        }
+        pipe.sync();
+        std::vector<uint8_t> kept;
+        if (sl) {
+            const ggml_type st = (ggml_type) s.second->type;
+            const int64_t n0 = (int64_t) s.second->shape[0];
+            const size_t unit = sl == 1 ? ggml_row_size(st, n0) * (size_t) s.second->shape[1]
+                              : sl == 2 ? ggml_row_size(st, n0)
+                                        : ggml_type_size(st);
             if (sl == 3 && ggml_blck_size(st) != 1) { e = s.second->name + ": quantized gate bias"; return false; }
             const auto & k = keep[(size_t) blk_of(s.name)];
             kept.resize(k.size() * unit);
@@ -295,7 +464,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         }
         if (t->type == (ggml_type) s.second->type) {
             ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
-        } else {   // dequantize + requantize in row chunks over the CPU threads
+        } else {
             const ggml_type st = (ggml_type) s.second->type;
             const auto * tr = ggml_get_type_traits(st);
             if (!tr->to_float) { e = s.second->name + ": no dequantizer for " + ggml_type_name(st); return false; }
@@ -321,6 +490,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         }
         wbytes += ggml_nbytes(t);
     }
+    pipe.sync();
     if (use_stash && !restored) {
         // the first load: keep its bytes for the next re-creation.  On a thread: the 2.9 GB copy into fresh host pages
         // took 3.7 s on the first prompt's critical path.  A re-creation only follows this drafter's destruction, which
