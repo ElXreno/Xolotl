@@ -110,6 +110,7 @@ struct Ds41ConvPool::Impl {
 
     struct Bnd {
         int64_t pos = 0;
+        int ring_slack = 16;
         std::vector<uint32_t> slabs;
         std::vector<float> logits;
         std::vector<std::vector<uint8_t>> blobs;
@@ -569,6 +570,7 @@ Ds41PoolId Ds41ConvPool::save(const Ds41PoolTargets & dev, const int32_t * token
     if (good && new_bnd) {
         nb = std::make_shared<Impl::Bnd>();
         nb->pos = n;
+        nb->ring_slack = std::clamp(opts.ring_slack, 0, 16);
         for (size_t i = 0; i < im.region_slabs; ++i) nb->slabs.push_back(im.take_slab());
         good = im.copy_regions(nb->slabs, dev, true, bytes, err);
         if (logits && n_logits) nb->logits.assign(logits, logits + n_logits);
@@ -635,7 +637,12 @@ Ds41PoolMatch Ds41ConvPool::best_prefix(const int32_t * tokens, const uint64_t *
             best = {};
             best.rec = id; best.boundary = b; best.pos = pos; best.lcp = l;
             best.has_logits = !r.bnd[(size_t) b]->logits.empty();
-            if (b + 1 < (int) r.bnd.size()) { best.next_boundary = b + 1; best.next_pos = r.bnd[(size_t) b + 1]->pos; }
+            best.pos_slack = r.bnd[(size_t) b]->ring_slack;
+            if (b + 1 < (int) r.bnd.size()) {
+                best.next_boundary = b + 1;
+                best.next_pos = r.bnd[(size_t) b + 1]->pos;
+                best.next_slack = r.bnd[(size_t) b + 1]->ring_slack;
+            }
             best_stamp = r.stamp;
         }
     }
@@ -833,7 +840,7 @@ std::vector<Ds41PoolRecordInfo> Ds41ConvPool::records() const {
         x.id = id; x.n = r.n(); x.pinned = r.pinned; x.stamp = r.stamp; x.chunks = r.chunks.size();
         for (uint32_t s : r.chunks) x.own_slabs += im.slab_ref[s] == 1;
         for (const auto & b : r.bnd) {
-            x.boundaries.push_back({ b->pos, !b->logits.empty() });
+            x.boundaries.push_back({ b->pos, !b->logits.empty(), b->ring_slack });
             if (b.use_count() == 1) x.own_slabs += b->slabs.size();
         }
         v.push_back(std::move(x));

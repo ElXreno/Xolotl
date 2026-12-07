@@ -67,24 +67,23 @@ inline size_t conv_common_prefix(const int * a, const uint64_t * ai, size_t ain,
 /// A resume at s below a boundary b reads the window [s - SWA + 1, s) from b's ring (positions [b - RAW, b), RAW =
 /// SWA + 16) and, at an odd s, the ratio-2 state of s - 1 (b's holds b - 2, b - 1): exact for an even s, b - s <= 16.
 constexpr int64_t kConvPartialMax = 16;
-constexpr int64_t conv_partial_resume(int64_t lcp, int64_t boundary) {
+constexpr int64_t conv_partial_resume(int64_t lcp, int64_t boundary, int64_t max_back = kConvPartialMax) {
+    const int64_t lim = max_back < 0 ? 0 : (max_back > kConvPartialMax ? kConvPartialMax : max_back);
     const int64_t s = lcp & ~(int64_t) 1;
-    return (s < boundary && boundary - s <= kConvPartialMax) ? s : 0;
+    return (s < boundary && boundary - s <= lim) ? s : 0;
 }
 
 struct ConvMatch {
-    int64_t rec = 0;            ///< 0 = no match
-    int boundary = -1, next_boundary_idx = -1;   ///< the store's boundary indices for pos / next_boundary
-    int64_t pos = 0;            ///< the boundary when it is a prefix of the prompt (<= lcp, <= n); 0 = none
-    int64_t lcp = 0;            ///< common prefix of the record and the prompt
-    int64_t next_boundary = -1; ///< the record's boundary above lcp (for conv_partial_resume), -1 = none
+    int64_t rec = 0;
+    int boundary = -1, next_boundary_idx = -1;
+    int64_t pos = 0;
+    int64_t lcp = 0;
+    int64_t next_boundary = -1;
     bool has_logits = false;
-    /// The furthest exact resume: the boundary under the common prefix, or a few tokens below the next boundary
-    /// (conv_partial_resume), whichever is further.  xolotl 2026-11-08: this used to take `pos` whenever there was
-    /// one, so a client that re-rendered the last 3 tokens of a 64,369-token prompt after an interrupted reply
-    /// resumed at the boundary before (53,796) and re-read 10,593 tokens, when 64,366 was reachable.
+    int64_t next_slack = kConvPartialMax;
+    int64_t pos_slack = kConvPartialMax;
     constexpr int64_t resume() const {
-        const int64_t part = next_boundary > 0 ? conv_partial_resume(lcp, next_boundary) : 0;
+        const int64_t part = next_boundary > 0 ? conv_partial_resume(lcp, next_boundary, next_slack) : 0;
         return part > pos ? part : pos;
     }
 };
@@ -111,7 +110,7 @@ public:
     /// Save the boundary n (the snapshot tensors hold its state). 0 = not saved (too big for the budget even empty).
     /// The same tokens + identities again only refresh the LRU; a record whose tokens are a prefix of these goes.
     int64_t save(Ds41Dense & dense, const int * tokens, const uint64_t * ident, size_t ident_n, int64_t n,
-                 const float * logits, size_t n_logits, std::string & err) {
+                 const float * logits, size_t n_logits, std::string & err, int ring_slack = (int) kConvPartialMax) {
         if (!enabled() || n < 1) { err = "disabled"; return 0; }
         for (size_t i = 0; i < recs_.size(); ++i) {
             Rec & r = recs_[i];
@@ -120,12 +119,13 @@ public:
                                    ident_n, (size_t) n) == (size_t) n) {
                 Rec keep = std::move(r);
                 recs_.erase(recs_.begin() + (std::ptrdiff_t) i);
-                recs_.push_back(std::move(keep));   // most recently used last
+                recs_.push_back(std::move(keep));
                 return recs_.back().id;
             }
         }
         Rec r;
         r.id = ++next_id_;
+        r.ring_slack = std::max(0, std::min((int) kConvPartialMax, ring_slack));
         r.tokens.assign(tokens, tokens + n);
         bool any = false;
         for (size_t i = 0; i < ident_n && i < (size_t) n; ++i) any |= ident[i] != 0;
@@ -173,7 +173,7 @@ public:
             m.lcp = (int64_t) conv_common_prefix(r.tokens.data(), r.ident.data(), r.ident.size(), r.tokens.size(),
                                                  tokens, ident, ident_n, (size_t) n);
             const int64_t b = (int64_t) r.tokens.size();
-            if (m.lcp == b && b <= n) m.pos = b; else m.next_boundary = b;
+            if (m.lcp == b && b <= n) { m.pos = b; m.pos_slack = r.ring_slack; } else { m.next_boundary = b; m.next_slack = r.ring_slack; }
             m.has_logits = !r.logits.empty();
             if (m.resume() > best.resume()) best = m;
         }
@@ -231,6 +231,7 @@ private:
         std::vector<Region> regions;
         size_t bytes = 0;
         bool pinned = false;
+        int ring_slack = (int) kConvPartialMax;
     };
     static void dense_sync(Ds41Dense & d) { ggml_backend_synchronize(d.backend()); }
     std::deque<Rec> recs_;   // least recently used first
@@ -254,12 +255,14 @@ public:
         return pool_.init(lay, c, err);
     }
     int64_t save(Ds41Dense & dense, const int * tokens, const uint64_t * ident, size_t ident_n, int64_t n,
-                 const float * logits, size_t n_logits, std::string & err) {
+                 const float * logits, size_t n_logits, std::string & err, int ring_slack = (int) kConvPartialMax) {
         const uint64_t * ids = pad(ident, ident_n, n);
-        ggml_backend_synchronize(dense.backend());   // the device data is final (the save reads it on the pool's stream)
+        ggml_backend_synchronize(dense.backend());
         if (!retarget(dense, err)) return 0;
         static_assert(sizeof(int) == sizeof(int32_t), "token ids are int32");
-        return (int64_t) pool_.save(snap_, reinterpret_cast<const int32_t *>(tokens), ids, n, logits, n_logits, err);
+        Ds41PoolSaveOpts opts;
+        opts.ring_slack = ring_slack;
+        return (int64_t) pool_.save(snap_, reinterpret_cast<const int32_t *>(tokens), ids, n, logits, n_logits, err, opts);
     }
     ConvMatch best_prefix(const int * tokens, const uint64_t * ident, size_t ident_n, int64_t n) {
         const uint64_t * ids = pad(ident, ident_n, n);
@@ -272,18 +275,19 @@ public:
         m.has_logits = pm.has_logits;
         m.next_boundary = pm.next_pos;
         m.next_boundary_idx = pm.next_boundary;
-        if (m.pos > 0 && m.next_boundary > 0 && conv_partial_resume(m.lcp, m.next_boundary) <= m.pos) m.next_boundary = -1;
+        m.pos_slack = pm.pos_slack;
+        m.next_slack = pm.next_slack;
+        if (m.pos > 0 && m.next_boundary > 0 && conv_partial_resume(m.lcp, m.next_boundary, m.next_slack) <= m.pos) m.next_boundary = -1;
         if (m.pos == 0 && !ids) {
-            // a record with no boundary under the common prefix: best_prefix skips it, but a boundary within 16 above
-            // the prefix resumes too (conv_partial_resume).  Text prompts only (records() carries no identities).
             for (const auto & r : pool_.records()) {
                 const std::vector<int32_t> t = pool_.tokens(r.id);
                 const int64_t l = (int64_t) conv_common_prefix(t.data(), nullptr, 0, t.size(), tokens, nullptr, 0, (size_t) n);
                 for (size_t b = 0; b < r.boundaries.size(); ++b) {
-                    const int64_t s = r.boundaries[b].pos > l ? conv_partial_resume(l, r.boundaries[b].pos) : 0;
+                    const int64_t s = r.boundaries[b].pos > l ? conv_partial_resume(l, r.boundaries[b].pos, r.boundaries[b].ring_slack) : 0;
                     if (s > m.resume()) {
                         m = ConvMatch();
                         m.rec = (int64_t) r.id; m.lcp = l; m.next_boundary = r.boundaries[b].pos; m.next_boundary_idx = (int) b;
+                        m.next_slack = r.boundaries[b].ring_slack;
                     }
                 }
             }
@@ -366,8 +370,8 @@ public:
 #else
 #define DS41_STORE_CALL(x) (host_->x)
 #endif
-    int64_t save(Ds41Dense & d, const int * t, const uint64_t * id, size_t idn, int64_t n, const float * lg, size_t nl, std::string & err) {
-        return DS41_STORE_CALL(save(d, t, id, idn, n, lg, nl, err));
+    int64_t save(Ds41Dense & d, const int * t, const uint64_t * id, size_t idn, int64_t n, const float * lg, size_t nl, std::string & err, int ring_slack = (int) kConvPartialMax) {
+        return DS41_STORE_CALL(save(d, t, id, idn, n, lg, nl, err, ring_slack));
     }
     ConvMatch best_prefix(const int * t, const uint64_t * id, size_t idn, int64_t n) { return DS41_STORE_CALL(best_prefix(t, id, idn, n)); }
     bool restore(Ds41Dense & d, const ConvMatch & m, int64_t from, ConvRestore & out, std::string & err) {

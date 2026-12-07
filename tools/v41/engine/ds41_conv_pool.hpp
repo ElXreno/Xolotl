@@ -91,20 +91,21 @@ struct Ds41PoolBlob {
     size_t bytes = 0;
 };
 struct Ds41PoolSaveOpts {
-    bool pin = false;                       ///< pin the new record (a shared root); refused past pinned_max_frac
-    std::vector<Ds41PoolBlob> blobs;        ///< host blobs kept with the new boundary (e.g. the DSpark seed rows)
+    bool pin = false;
+    std::vector<Ds41PoolBlob> blobs;
+    int ring_slack = 16;
 };
 
 struct Ds41PoolMatch {
     Ds41PoolId rec = 0;
-    int boundary = -1;          ///< index into the record's boundaries (ascending pos)
-    int64_t pos = 0;            ///< the boundary: resume decoding at this position (0 = no match)
-    int64_t lcp = 0;            ///< common prefix of the record's tokens + identities with the prompt (>= pos)
+    int boundary = -1;
+    int64_t pos = 0;
+    int64_t lcp = 0;
     bool has_logits = false;
-    /// The same record's nearest boundary PAST lcp (index / position, -1 = none): the logic's fixed PARK_PARTIAL
-    /// resumes at s < next_pos from it when next_pos - s <= RAW - SWA (the ring still holds the window).
     int next_boundary = -1;
     int64_t next_pos = -1;
+    int pos_slack = 16;
+    int next_slack = 16;
 };
 
 struct Ds41PoolRestore {
@@ -120,6 +121,7 @@ struct Ds41PoolRestore {
 struct Ds41PoolBoundaryInfo {
     int64_t pos = 0;
     bool logits = false;
+    int ring_slack = 16;
 };
 struct Ds41PoolRecordInfo {
     Ds41PoolId id = 0;
