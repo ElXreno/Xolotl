@@ -7,6 +7,7 @@
 #include <cstdlib>
 
 #include "ds41_transcode.hpp"
+#include "strata/kernels/exl3_layout.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
@@ -39,6 +40,7 @@ inline MmqPlan mmq_plan(const strata::kernels::NativeExpertLayout& GL, int64_t B
     namespace mmq = strata::prefill::mmq;
     MmqPlan P;
     P.SL = BL;
+    if (strata::kernels::is_exl3_type(GL.gu_type) || strata::kernels::is_exl3_type(GL.d_type)) return P;
     const int ogt = GL.gu_type, out_ = GL.up_type >= 0 ? GL.up_type : GL.gu_type, odt = GL.d_type;
     P.gt = mmq_eff(ogt);
     P.ut = mmq_eff(out_);

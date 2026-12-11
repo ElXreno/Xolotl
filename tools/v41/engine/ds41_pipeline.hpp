@@ -65,8 +65,17 @@ std::vector<std::pair<int32_t, int32_t>> filter_ranked_layers(const std::vector<
 /// `stage_pcie`: per-stage pcie_frac; empty = use mc_template.pcie_frac for every stage.
 bool ds41_build_pipeline(const std::string & model, const std::string & layer_split, const std::vector<int> & split_devices,
                          int head_cuda_device, double vram_margin_gib, const std::vector<double> & stage_pcie,
-                         Ds41DenseConfig dc_template, Ds41MoeConfig mc_template, Ds41FileBlobs & shared_blobs, Ds41Pipeline & out,
-                         std::string & err);
+                         Ds41DenseConfig dc_template, Ds41MoeConfig mc_template, Ds41BlobSource & shared_blobs,
+                         const Ds41MoeGeom & shared_geom, Ds41Pipeline & out, std::string & err);
+
+inline bool ds41_build_pipeline(const std::string & model, const std::string & layer_split, const std::vector<int> & split_devices,
+                                int head_cuda_device, double vram_margin_gib, const std::vector<double> & stage_pcie,
+                                Ds41DenseConfig dc_template, Ds41MoeConfig mc_template, Ds41FileBlobs & shared_blobs,
+                                Ds41Pipeline & out, std::string & err) {
+    return ds41_build_pipeline(model, layer_split, split_devices, head_cuda_device, vram_margin_gib, stage_pcie,
+                               std::move(dc_template), std::move(mc_template), shared_blobs, shared_blobs.geom(),
+                               out, err);
+}
 
 /// One-time stderr lines for each stage boundary (and tail->head when offloaded).
 void ds41_log_pipeline_handoffs(const Ds41Pipeline & pipe);
