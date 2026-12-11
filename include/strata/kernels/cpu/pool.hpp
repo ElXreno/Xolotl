@@ -399,10 +399,26 @@ private:
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };
+    struct Exl3Buf {
+        alignas(64) float xh_g[MAXT][kNativeActBytes / sizeof(float)];
+        alignas(64) float xh_u[MAXT][kNativeActBytes / sizeof(float)];
+        alignas(64) float xh_d[MAXT][kNativeHBytes / sizeof(float)];
+        alignas(64) float acc_g[MAXT][kNativeFFMax];
+        alignas(64) float acc_u[MAXT][kNativeFFMax];
+        float xsum_g[MAXT];
+        float xsum_u[MAXT];
+        float xsum_d[MAXT];
+    };
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     const int* mslots_ = nullptr;   // run_split_multi_native_half: job e's split slot (null: slot e)
     std::vector<SplitBufMulti> split_multi_;
+    std::vector<Exl3Buf> exl3_buf_;
+    int exl3_nb_ = 0;
+    bool exl3_can_tile(const NativeFmt& f, const ExpertJobMulti* jobs, int nb) const;
+    void exl3_ensure_buf(int nb, const int* slots);
+    void exl3_run_gu(const NativeFmt& f, ExpertJobMulti* jobs, int nb, const int* slots, double& ms_gu, double& ms_q);
+    void exl3_run_down(const NativeFmt& f, ExpertJobMulti* jobs, int nb, const int* slots, double& ms_dn);
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own
@@ -436,7 +452,7 @@ private:
     std::vector<int> slice_threads_;  // threads draining each slice (the host counted in its own)
     int64_t pub_ns_ = 0;              // the current mode-5/6 phase's publish time (host only)
     double slice_ms_[2] = {0.0, 0.0}; // accumulated per-slice drain time (host only)
-    bool numa_phase() const { return numa_n_ > 0 && mode_ >= 5; }
+    bool numa_phase() const { return numa_n_ > 0 && (mode_ == 5 || mode_ == 6); }
     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
     int claim_slice(uint32_t epoch, int slice);
     std::atomic<uint32_t>& parked_of(int id) { return numa_n_ > 0 ? nsync_[(size_t) wslice_[(size_t) id]].parked : parked_; }

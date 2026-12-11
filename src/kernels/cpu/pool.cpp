@@ -1,5 +1,7 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/exl3_layout.hpp"
+#include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -740,7 +742,7 @@ void ExpertPool::diag(std::FILE* f) const {
              done = done_.load();
     // CBA: this summed-slices branch is never run by a test (it needs a diag call mid-phase), it is a trivial sum, a mid-phase
     // diag test if it ever misreports
-    if (numa_n_ > 0 && mode_ >= 5) {   // a split native batch never writes head_/done_: the slices' sums instead
+    if (numa_phase()) {   // a split native batch never writes head_/done_: the slices' sums instead
         claimed = total = done = 0;
         for (int k = 0; k < numa_n_; ++k) {
             const uint64_t sh = nsync_[(size_t) k].head.load();
@@ -1082,8 +1084,9 @@ void ExpertPool::worker(int id) {
         // STRATA_POOL_ADAPTIVE_SPIN: the host cannot change mode_ until every worker is parked - read it before the add
         if (adaptive_spin_) {
             const int m = mode_;
-            park_spin = (m == 0 || m == 2 || m == 4 || m == 6) ? std::chrono::microseconds(kAdaptiveFinalPhaseSpin)
-                                                               : spin_before_sleep_;
+            park_spin = (m == 0 || m == 2 || m == 4 || m == 6 || m == 11)
+                            ? std::chrono::microseconds(kAdaptiveFinalPhaseSpin)
+                            : spin_before_sleep_;
         }
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
@@ -1248,7 +1251,150 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
-        } else if (mode_ >= 5) {
+        } else if (mode_ == 9) {
+            namespace ec = strata::dsv41k::cpu;
+            const int max_nt = (int) mper_;
+            const int e = (int) i / (2 * max_nt);
+            const int rem = (int) i % (2 * max_nt);
+            const int r = rem / max_nt;
+            const int t = rem % max_nt;
+            if (e < exl3_nb_ && t < mjobs_[e].nt) {
+                const int slot = mslots_ ? mslots_[e] : e;
+                const NativeFmt& fd = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+                const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+                const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+                const uint8_t* blob = mjobs_[e].blob;
+                const ec::Exl3Part mp{(const uint32_t*) (blob + el.trellis[r]), (const uint16_t*) (blob + el.suh[r]),
+                                      (const uint16_t*) (blob + el.svh[r]), (int) fd.n_embd, (int) fd.n_ff, el.K[r]};
+                Exl3Buf& eb = exl3_buf_[(size_t) slot];
+                if (r == 0) eb.xsum_g[t] = ec::exl3_cpu_prepare(mp, (const float*) mjobs_[e].nact[t], eb.xh_g[t]);
+                else eb.xsum_u[t] = ec::exl3_cpu_prepare(mp, (const float*) mjobs_[e].nact[t], eb.xh_u[t]);
+            }
+        } else if (mode_ == 7) {
+            namespace ec = strata::dsv41k::cpu;
+            const int tpm = (int) (nfmt_->n_ff / 16);
+            const int ks1 = (int) (nfmt_->n_embd / 16);
+            const int64_t g0 = mrows_ * (int64_t) i / mtasks_;
+            const int64_t g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
+            for (int64_t g = g0; g < g1;) {
+                const int em = (int) (g / tpm);
+                const int e = em >> 1, r = em & 1;
+                const int t0 = (int) (g % tpm);
+                const int t1 = (int) std::min<int64_t>(tpm, t0 + (g1 - g));
+                const int slot = mslots_ ? mslots_[e] : e;
+                const NativeFmt& fd = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+                const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+                const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+                const uint8_t* blob = mjobs_[e].blob;
+                const ec::Exl3Part mp{(const uint32_t*) (blob + el.trellis[r]), (const uint16_t*) (blob + el.suh[r]),
+                                      (const uint16_t*) (blob + el.svh[r]), (int) fd.n_embd, (int) fd.n_ff, el.K[r]};
+                Exl3Buf& eb = exl3_buf_[(size_t) slot];
+                const int nt = mjobs_[e].nt;
+                const int span_cols = (t1 - t0) * 16;
+                const float* xhp[MAXT];
+                float* laccp[MAXT];
+                alignas(64) float sbuf[MAXT][256];
+                thread_local std::vector<float> dbuf;
+                float* base = nullptr;
+                if (span_cols > 256) {
+                    dbuf.resize((size_t) nt * (size_t) span_cols);
+                    base = dbuf.data();
+                }
+                for (int t = 0; t < nt; ++t) {
+                    xhp[t] = (r == 0) ? eb.xh_g[t] : eb.xh_u[t];
+                    float* lb = base ? (base + (size_t) t * (size_t) span_cols) : sbuf[t];
+                    laccp[t] = lb - t0 * 16;
+                }
+                ec::exl3_cpu_rows_acc_cols_n(mp, xhp, nt, 0, ks1, t0 * 16, t1 * 16, laccp);
+                for (int t = 0; t < nt; ++t) {
+                    float* dst = (r == 0) ? eb.acc_g[t] : eb.acc_u[t];
+                    const float* lb = base ? (base + (size_t) t * (size_t) span_cols) : sbuf[t];
+                    std::memcpy(dst + t0 * 16, lb, (size_t) span_cols * sizeof(float));
+                }
+                g += t1 - t0;
+            }
+        } else if (mode_ == 10) {
+            namespace ec = strata::dsv41k::cpu;
+            const int nbands = (int) (nfmt_->n_ff / 128);
+            const int e = (int) i / nbands;
+            const int c0 = ((int) i % nbands) * 128;
+            const int slot = mslots_ ? mslots_[e] : e;
+            const NativeFmt& fd = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+            const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+            const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+            const uint8_t* blob = mjobs_[e].blob;
+            const ec::Exl3Part gp{(const uint32_t*) (blob + el.trellis[0]), (const uint16_t*) (blob + el.suh[0]),
+                                  (const uint16_t*) (blob + el.svh[0]), (int) fd.n_embd, (int) fd.n_ff, el.K[0]};
+            const ec::Exl3Part up{(const uint32_t*) (blob + el.trellis[1]), (const uint16_t*) (blob + el.suh[1]),
+                                  (const uint16_t*) (blob + el.svh[1]), (int) fd.n_embd, (int) fd.n_ff, el.K[1]};
+            Exl3Buf& eb = exl3_buf_[(size_t) slot];
+            SplitBufMulti& sb = split_multi_[(size_t) slot];
+            alignas(64) float yg[128], yu[128];
+            for (int t = 0; t < mjobs_[e].nt; ++t) {
+                ec::exl3_cpu_band_out(gp, eb.acc_g[t] + c0, eb.xsum_g[t], c0, yg);
+                ec::exl3_cpu_band_out(up, eb.acc_u[t] + c0, eb.xsum_u[t], c0, yu);
+                for (int r = 0; r < 128; ++r)
+                    sb.ff[t][c0 + r] = native_act_value(fd.act, yg[r], yu[r], fd.swiglu_limit, fd.situ_beta, fd.situ_beta_l);
+            }
+        } else if (mode_ == 8) {
+            namespace ec = strata::dsv41k::cpu;
+            const int tpm = (int) (nfmt_->n_embd / 16);
+            const int ks1 = (int) (nfmt_->n_ff / 16);
+            const int64_t g0 = mrows_ * (int64_t) i / mtasks_;
+            const int64_t g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
+            for (int64_t g = g0; g < g1;) {
+                const int e = (int) (g / tpm);
+                const int t0 = (int) (g % tpm);
+                const int t1 = (int) std::min<int64_t>(tpm, t0 + (g1 - g));
+                const int slot = mslots_ ? mslots_[e] : e;
+                const NativeFmt& fd = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+                const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+                const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+                const uint8_t* blob = mjobs_[e].blob;
+                const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
+                                      (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2]};
+                Exl3Buf& eb = exl3_buf_[(size_t) slot];
+                const int nt = mjobs_[e].nt;
+                const int span_cols = (t1 - t0) * 16;
+                const float* xhp[MAXT];
+                float* laccp[MAXT];
+                alignas(64) float sbuf[MAXT][256];
+                thread_local std::vector<float> dbuf;
+                float* base = nullptr;
+                if (span_cols > 256) {
+                    dbuf.resize((size_t) nt * (size_t) span_cols);
+                    base = dbuf.data();
+                }
+                for (int t = 0; t < nt; ++t) {
+                    xhp[t] = eb.xh_d[t];
+                    float* lb = base ? (base + (size_t) t * (size_t) span_cols) : sbuf[t];
+                    laccp[t] = lb - t0 * 16;
+                }
+                ec::exl3_cpu_rows_acc_cols_n(dp, xhp, nt, 0, ks1, t0 * 16, t1 * 16, laccp);
+                for (int t = 0; t < nt; ++t) {
+                    const float* lb = base ? (base + (size_t) t * (size_t) span_cols) : sbuf[t];
+                    std::memcpy(mjobs_[e].out[t] + t0 * 16, lb, (size_t) span_cols * sizeof(float));
+                }
+                g += t1 - t0;
+            }
+        } else if (mode_ == 11) {
+            namespace ec = strata::dsv41k::cpu;
+            const int nbands = (int) (nfmt_->n_embd / 128);
+            const int e = (int) i / nbands;
+            const int c0 = ((int) i % nbands) * 128;
+            const int slot = mslots_ ? mslots_[e] : e;
+            const NativeFmt& fd = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+            const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+            const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+            const uint8_t* blob = mjobs_[e].blob;
+            const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
+                                  (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2]};
+            Exl3Buf& eb = exl3_buf_[(size_t) slot];
+            for (int t = 0; t < mjobs_[e].nt; ++t) {
+                float* dst = mjobs_[e].out[t] + c0;
+                ec::exl3_cpu_band_out(dp, dst, eb.xsum_d[t], c0, dst);
+            }
+        } else if (mode_ == 5 || mode_ == 6) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
             // Task j of T over R rows of `h` per expert from matrix row `row0`: the whole phase (R = mrows_, h = per,
@@ -1261,7 +1407,10 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
+            const bool exl3_bands = !sliced && (mode_ == 5 ? is_exl3_type(nfmt_->gu_type) : is_exl3_type(nfmt_->d_type)) &&
+                                    (R % 128 == 0);
+            const int64_t g0 = exl3_bands ? ((R / 128) * j / T) * 128 : R * j / T;
+            const int64_t g1 = exl3_bands ? ((R / 128) * (j + 1) / T) * 128 : R * (j + 1) / T;
             for (int64_t g = g0; g < g1;) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
@@ -1419,6 +1568,115 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+bool ExpertPool::exl3_can_tile(const NativeFmt& f, const ExpertJobMulti* jobs, int nb) const {
+    static const bool off = std::getenv("STRATA_NO_EXL3_TILE") != nullptr && std::getenv("STRATA_NO_EXL3_TILE")[0] == '1';
+    if (off || numa_n_ > 0 || strata::dsv41k::cpu::exl3_cpu_tier() == 0) return false;
+    if (f.n_embd <= 0 || f.n_ff <= 0 || (f.n_embd % 128) != 0 || (f.n_ff % 128) != 0) return false;
+    if ((size_t) f.n_embd > kNativeActBytes / sizeof(float) || (size_t) f.n_ff > kNativeHBytes / sizeof(float) ||
+        f.n_ff > kNativeFFMax) return false;
+    for (int e = 0; e < nb; ++e) {
+        const NativeFmt& fd = jobs[e].fmt ? *jobs[e].fmt : f;
+        if (!is_exl3_type(fd.gu_type) || !is_exl3_type(fd.d_type)) return false;
+        if (fd.up_type >= 0 && !is_exl3_type(fd.up_type)) return false;
+        if (jobs[e].nt <= 0 || jobs[e].nt > MAXT) return false;
+    }
+    return true;
+}
+
+void ExpertPool::exl3_ensure_buf(int nb, const int* slots) {
+    int mx = nb - 1;
+    if (slots) {
+        mx = 0;
+        for (int e = 0; e < nb; ++e) mx = (std::max)(mx, slots[e]);
+    }
+    if ((size_t) (mx + 1) > exl3_buf_.size()) exl3_buf_.resize((size_t) (mx + 1));
+}
+
+void ExpertPool::exl3_run_gu(const NativeFmt& f, ExpertJobMulti* jobs, int nb, const int* slots,
+                             double& ms_gu, double& ms_q) {
+    namespace ec = strata::dsv41k::cpu;
+    exl3_ensure_buf(nb, slots);
+    mjobs_ = jobs;
+    nfmt_ = &f;
+    mslots_ = slots;
+    exl3_nb_ = nb;
+    const auto a = std::chrono::steady_clock::now();
+    int max_nt = 1;
+    for (int e = 0; e < nb; ++e) max_nt = (std::max)(max_nt, jobs[e].nt);
+    if (nb * 2 * max_nt >= 4 && (n_ + (host_works_ ? 1 : 0)) > 1) {
+        mper_ = max_nt;
+        run_phase(9, nb * 2 * max_nt);
+    } else {
+        for (int e = 0; e < nb; ++e) {
+            const int slot = slots ? slots[e] : e;
+            const NativeFmt& fd = jobs[e].fmt ? *jobs[e].fmt : f;
+            const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+            const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+            const uint8_t* blob = jobs[e].blob;
+            const ec::Exl3Part gp{(const uint32_t*) (blob + el.trellis[0]), (const uint16_t*) (blob + el.suh[0]),
+                                  (const uint16_t*) (blob + el.svh[0]), (int) fd.n_embd, (int) fd.n_ff, el.K[0]};
+            const ec::Exl3Part up{(const uint32_t*) (blob + el.trellis[1]), (const uint16_t*) (blob + el.suh[1]),
+                                  (const uint16_t*) (blob + el.svh[1]), (int) fd.n_embd, (int) fd.n_ff, el.K[1]};
+            Exl3Buf& eb = exl3_buf_[(size_t) slot];
+            for (int t = 0; t < jobs[e].nt; ++t) {
+                eb.xsum_g[t] = ec::exl3_cpu_prepare(gp, (const float*) jobs[e].nact[t], eb.xh_g[t]);
+                eb.xsum_u[t] = ec::exl3_cpu_prepare(up, (const float*) jobs[e].nact[t], eb.xh_u[t]);
+            }
+        }
+    }
+    mrows_ = (int64_t) nb * 2 * (f.n_ff / 16);
+    mtasks_ = phase_tasks(mrows_);
+    run_phase(7, mtasks_);
+    run_phase(10, nb * (int) (f.n_ff / 128));
+    const auto b = std::chrono::steady_clock::now();
+    for (int e = 0; e < nb; ++e) {
+        const int slot = slots ? slots[e] : e;
+        SplitBufMulti& sb = split_multi_[(size_t) slot];
+        Exl3Buf& eb = exl3_buf_[(size_t) slot];
+        const NativeFmt& fd = jobs[e].fmt ? *jobs[e].fmt : f;
+        const int up_ty = fd.up_type >= 0 ? fd.up_type : fd.gu_type;
+        const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
+        const uint8_t* blob = jobs[e].blob;
+        const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
+                              (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2]};
+        for (int t = 0; t < jobs[e].nt; ++t) {
+            if (jobs[e].lora_a) {
+                const float* hh = sb.ff[t];
+                const float* la = jobs[e].lora_a;
+                float s = 0.f;
+                for (int64_t j = 0; j < fd.n_ff; ++j) s += la[j] * hh[j];
+                jobs[e].lora_s[t] = s;
+            }
+            eb.xsum_d[t] = ec::exl3_cpu_prepare(dp, sb.ff[t], eb.xh_d[t]);
+        }
+    }
+    const auto c = std::chrono::steady_clock::now();
+    ms_gu += std::chrono::duration<double, std::milli>(b - a).count();
+    ms_q += std::chrono::duration<double, std::milli>(c - b).count();
+}
+
+void ExpertPool::exl3_run_down(const NativeFmt& f, ExpertJobMulti* jobs, int nb, const int* slots, double& ms_dn) {
+    exl3_ensure_buf(nb, slots);
+    mjobs_ = jobs;
+    nfmt_ = &f;
+    mslots_ = slots;
+    exl3_nb_ = nb;
+    const auto c = std::chrono::steady_clock::now();
+    mrows_ = (int64_t) nb * (f.n_embd / 16);
+    mtasks_ = phase_tasks(mrows_);
+    run_phase(8, mtasks_);
+    run_phase(11, nb * (int) (f.n_embd / 128));
+    for (int e = 0; e < nb; ++e)
+        if (jobs[e].lora_a && jobs[e].lora_b)
+            for (int t = 0; t < jobs[e].nt; ++t) {
+                float* o = jobs[e].out[t];
+                const float s = jobs[e].lora_s[t];
+                const float* lb = jobs[e].lora_b;
+                if (o) for (int64_t j = 0; j < f.n_embd; ++j) o[j] += s * lb[j];
+            }
+    ms_dn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c).count();
+}
+
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     // Fork (DS4.1 mixed tiers): one batch may carry several format classes as long as they share the model's
@@ -1434,6 +1692,11 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
+        if (exl3_can_tile(f, jobs + b0, nb)) {
+            exl3_run_gu(f, jobs + b0, nb, nullptr, ms_multi_gu, ms_multi_q);
+            exl3_run_down(f, jobs + b0, nb, nullptr, ms_multi_down);
+            continue;
+        }
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         mper_ = f.n_ff;
@@ -1491,6 +1754,18 @@ void ExpertPool::run_split_multi_native_half(const NativeFmt& f, ExpertJobMulti*
             return;
         }
     const auto t0 = std::chrono::steady_clock::now();
+    if (exl3_can_tile(f, jobs, n)) {
+        if (half == 0) {
+            exl3_run_gu(f, jobs, n, slots, ms_multi_gu, ms_multi_q);
+        } else {
+            exl3_run_down(f, jobs, n, slots, ms_multi_down);
+            multi_bytes += (int64_t) n * (int64_t) f.bytes;
+        }
+        mslots_ = nullptr;
+        mode_ = 0;
+        ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
     mjobs_ = jobs;
     nfmt_ = &f;
     mslots_ = slots;

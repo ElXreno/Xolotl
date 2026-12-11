@@ -272,12 +272,12 @@ bool Ds41Pipeline::head_logits(int row0, int nrows, float * out, std::string & e
 
 bool ds41_build_pipeline(const std::string & model, const std::string & layer_split, const std::vector<int> & split_devices,
                          int head_cuda_device, double vram_margin_gib, const std::vector<double> & stage_pcie,
-                         Ds41DenseConfig dc_template, Ds41MoeConfig mc_template, Ds41FileBlobs & shared_blobs, Ds41Pipeline & out,
-                         std::string & err) {
+                         Ds41DenseConfig dc_template, Ds41MoeConfig mc_template, Ds41BlobSource & shared_blobs,
+                         const Ds41MoeGeom & shared_geom, Ds41Pipeline & out, std::string & err) {
     out.stages.clear();
     out.head.reset();
     out.split_layers.clear();
-    const Ds41MoeGeom & TG = shared_blobs.geom();
+    const Ds41MoeGeom & TG = shared_geom;
     std::vector<int> splits;
     if (!parse_layer_splits(layer_split, TG.n_layers, splits, err)) {
         if (layer_split.empty()) {

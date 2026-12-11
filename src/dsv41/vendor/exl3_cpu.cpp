@@ -39,6 +39,9 @@ constexpr int kGemmK = 256;
 #define EXL3_AVX512 __attribute__((target("avx512f,avx512bw,fma")))
 #define EXL3_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define EXL3_AVX2_INLINE __attribute__((target("avx2,fma,f16c"), always_inline)) inline
+#define EXL3_AVXVNNI __attribute__((target("avx2,fma,f16c,avxvnni")))
+#define EXL3_AVXVNNI_INLINE __attribute__((target("avx2,fma,f16c,avxvnni"), always_inline)) inline
+#define EXL3_HAVE_AVXVNNI 1
 #elif defined(_MSC_VER)
 #define EXL3_AVX512
 #define EXL3_AVX2
@@ -295,7 +298,9 @@ EXL3_AVX512 void rows_avx512_n(const Exl3Part& m, const float* const* xh, int ks
             for (int r = 0; r < 16; ++r) xk[i][r] = xh[i][ks * 16 + r];
         for (int t = t0; t < t1; ++t) {
             const uint32_t* w = row + (size_t) t * W;
-            const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W;
+            const uint32_t* pf = span < 16
+                ? (row + 4 * row_words + (size_t) t * W)
+                : (t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W);
             for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
             const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
             const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
@@ -716,32 +721,32 @@ EXL3_AVX2 void band_avx2(const Exl3Part& m, const float* xh, int tc0, int ks0, i
 // tile's halves one after the other (N accumulators, not 2N: 16 registers) - 2 activations 1.55 -> 1.34 ms an
 // expert-token on one Zen 3 core, 3: 1.18 -> 1.11
 template <int N, int... I>
-EXL3_AVX2_INLINE void avx2_fma_n(__m256 f, const float* const (&xk)[N], int r, __m256 (&a)[N],
+EXL3_AVX2_INLINE void avx2_fma_n(__m256 f, const float (&xs)[N][16], int r, __m256 (&a)[N],
                                  std::integer_sequence<int, I...>) {
-    ((a[I] = _mm256_fmadd_ps(f, _mm256_broadcast_ss(xk[I] + r), a[I])), ...);
+    ((a[I] = _mm256_fmadd_ps(f, _mm256_broadcast_ss(&xs[I][r]), a[I])), ...);
 }
 template <int K, int N, int H, int R>
-EXL3_AVX2_INLINE void avx2_rows_n(const __m256i (&C)[K], const float* const (&xk)[N], __m256 (&a)[N],
+EXL3_AVX2_INLINE void avx2_rows_n(const __m256i (&C)[K], const float (&xs)[N][16], __m256 (&a)[N],
                                   const Avx2Consts& k) {
     if constexpr (R < 16) {
-        avx2_fma_n<N>(avx2_sums<K, R, H>(C, k), xk, R, a, std::make_integer_sequence<int, N>{});
-        avx2_rows_n<K, N, H, R + 1>(C, xk, a, k);
+        avx2_fma_n<N>(avx2_sums<K, R, H>(C, k), xs, R, a, std::make_integer_sequence<int, N>{});
+        avx2_rows_n<K, N, H, R + 1>(C, xs, a, k);
     }
 }
 template <int N, int... I>
-EXL3_AVX2_INLINE void avx2_fma_n2(__m256 f0, __m256 f1, const float* const (&xk)[N], int r, __m256 (&lo)[N],
+EXL3_AVX2_INLINE void avx2_fma_n2(__m256 f0, __m256 f1, const float (&xs)[N][16], int r, __m256 (&lo)[N],
                                   __m256 (&hi)[N], std::integer_sequence<int, I...>) {
-    ((lo[I] = _mm256_fmadd_ps(f0, _mm256_broadcast_ss(xk[I] + r), lo[I]),
-      hi[I] = _mm256_fmadd_ps(f1, _mm256_broadcast_ss(xk[I] + r), hi[I])),
+    ((lo[I] = _mm256_fmadd_ps(f0, _mm256_broadcast_ss(&xs[I][r]), lo[I]),
+      hi[I] = _mm256_fmadd_ps(f1, _mm256_broadcast_ss(&xs[I][r]), hi[I])),
      ...);
 }
 template <int K, int N, int R>
-EXL3_AVX2_INLINE void avx2_rows_n2(const __m256i (&C)[K], const float* const (&xk)[N], __m256 (&lo)[N],
+EXL3_AVX2_INLINE void avx2_rows_n2(const __m256i (&C)[K], const float (&xs)[N][16], __m256 (&lo)[N],
                                    __m256 (&hi)[N], const Avx2Consts& k) {
     if constexpr (R < 16) {
-        avx2_fma_n2<N>(avx2_sums<K, R, 0>(C, k), avx2_sums<K, R, 1>(C, k), xk, R, lo, hi,
+        avx2_fma_n2<N>(avx2_sums<K, R, 0>(C, k), avx2_sums<K, R, 1>(C, k), xs, R, lo, hi,
                        std::make_integer_sequence<int, N>{});
-        avx2_rows_n2<K, N, R + 1>(C, xk, lo, hi, k);
+        avx2_rows_n2<K, N, R + 1>(C, xs, lo, hi, k);
     }
 }
 template <int K, int N>
@@ -760,22 +765,22 @@ EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, i
     for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
         const char* pf = (const char*) (row + 4 * row_words);
         for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        const float* xk[N];
-        for (int i = 0; i < N; ++i) xk[i] = xh[i] + ks * 16;
+        alignas(32) float xs[N][16];
+        for (int i = 0; i < N; ++i) std::memcpy(xs[i], xh[i] + ks * 16, 16 * sizeof(float));
         for (int t = 0; t < 8; ++t) {
             __m256i C[K];
             avx2_classes<K>(row + t * W, C);
             if constexpr (N <= 3) {
                 __m256 lo[N], hi[N];
                 for (int i = 0; i < N; ++i) lo[i] = acc[t][0][i], hi[i] = acc[t][1][i];
-                avx2_rows_n2<K, N, 0>(C, xk, lo, hi, k);
+                avx2_rows_n2<K, N, 0>(C, xs, lo, hi, k);
                 for (int i = 0; i < N; ++i) acc[t][0][i] = lo[i], acc[t][1][i] = hi[i];
             } else {
                 __m256 a[N];
                 for (int i = 0; i < N; ++i) a[i] = acc[t][0][i];
-                avx2_rows_n<K, N, 0, 0>(C, xk, a, k);
+                avx2_rows_n<K, N, 0, 0>(C, xs, a, k);
                 for (int i = 0; i < N; ++i) acc[t][0][i] = a[i], a[i] = acc[t][1][i];
-                avx2_rows_n<K, N, 1, 0>(C, xk, a, k);
+                avx2_rows_n<K, N, 1, 0>(C, xs, a, k);
                 for (int i = 0; i < N; ++i) acc[t][1][i] = a[i];
             }
         }
@@ -803,37 +808,215 @@ EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, i
     const int span = t1 - t0;
     const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
     for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const float* xk[N];
-        for (int i = 0; i < N; ++i) xk[i] = xh[i] + ks * 16;
+        alignas(32) float xs[N][16];
+        for (int i = 0; i < N; ++i) std::memcpy(xs[i], xh[i] + ks * 16, 16 * sizeof(float));
         for (int t = t0; t < t1; ++t) {
             const uint32_t* w = row + (size_t) t * W;
-            const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W;
+            const uint32_t* pf = span < 16
+                ? (row + 4 * row_words + (size_t) t * W)
+                : (t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W);
             for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
             __m256i C[K];
             avx2_classes<K>(w, C);
             if constexpr (N == 1) {
                 __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
-                avx2_rows<K, 0>(C, xk[0], lo, hi, k);
+                avx2_rows<K, 0>(C, xs[0], lo, hi, k);
                 _mm256_storeu_ps(acc[0] + t * 16, lo);
                 _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
             } else if constexpr (N <= 3) {
                 __m256 lo[N], hi[N];
                 for (int i = 0; i < N; ++i)
                     lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                avx2_rows_n2<K, N, 0>(C, xk, lo, hi, k);
+                avx2_rows_n2<K, N, 0>(C, xs, lo, hi, k);
                 for (int i = 0; i < N; ++i)
                     _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
             } else {
                 __m256 a[N];
                 for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
-                avx2_rows_n<K, N, 0, 0>(C, xk, a, k);
+                avx2_rows_n<K, N, 0, 0>(C, xs, a, k);
                 for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16, a[i]), a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                avx2_rows_n<K, N, 1, 0>(C, xk, a, k);
+                avx2_rows_n<K, N, 1, 0>(C, xs, a, k);
                 for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
             }
         }
     }
 }
+
+#if defined(EXL3_HAVE_AVXVNNI)
+struct VnniConsts {
+    __m256i mult, ones8, low16;
+};
+EXL3_AVXVNNI_INLINE VnniConsts vnni_consts() {
+    return {_mm256_set1_epi32((int) kMul1), _mm256_set1_epi8(1), _mm256_set1_epi32(0xffff)};
+}
+template <int K, int R, int H>
+EXL3_AVXVNNI_INLINE __m256 vnni_sums(const __m256i (&C)[K], const VnniConsts& k) {
+    constexpr const Avx2Tab<K>& T = kAvx2Tab<K>;
+    constexpr int sh = T.sh[R][H];
+    const __m256i b = avx2_gather<K, R, H, 1>(C);
+    __m256i st;
+    if constexpr (T.one[R][H] && sh == 16) {
+        st = _mm256_srli_epi32(b, 16);
+    } else if constexpr (T.one[R][H]) {
+        st = _mm256_and_si256(_mm256_srli_epi32(b, sh), k.low16);
+    } else {
+        const __m256i a = avx2_gather<K, R, H, 0>(C);
+        st = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(b, sh), _mm256_slli_epi32(a, 32 - sh)), k.low16);
+    }
+    return _mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_mullo_epi32(st, k.mult), k.ones8));
+}
+template <int K, int R>
+EXL3_AVXVNNI_INLINE void vnni_rows(const __m256i (&C)[K], const float* xk, __m256& lo, __m256& hi, const VnniConsts& k) {
+    if constexpr (R < 16) {
+        const __m256 xv = _mm256_broadcast_ss(xk + R);
+        lo = _mm256_fmadd_ps(vnni_sums<K, R, 0>(C, k), xv, lo);
+        hi = _mm256_fmadd_ps(vnni_sums<K, R, 1>(C, k), xv, hi);
+        vnni_rows<K, R + 1>(C, xk, lo, hi, k);
+    }
+}
+template <int N, int... I>
+EXL3_AVXVNNI_INLINE void vnni_fma_n(__m256 f, const float (&xs)[N][16], int r, __m256 (&a)[N],
+                                    std::integer_sequence<int, I...>) {
+    ((a[I] = _mm256_fmadd_ps(f, _mm256_broadcast_ss(&xs[I][r]), a[I])), ...);
+}
+template <int K, int N, int H, int R>
+EXL3_AVXVNNI_INLINE void vnni_rows_n(const __m256i (&C)[K], const float (&xs)[N][16], __m256 (&a)[N],
+                                     const VnniConsts& k) {
+    if constexpr (R < 16) {
+        vnni_fma_n<N>(vnni_sums<K, R, H>(C, k), xs, R, a, std::make_integer_sequence<int, N>{});
+        vnni_rows_n<K, N, H, R + 1>(C, xs, a, k);
+    }
+}
+template <int N, int... I>
+EXL3_AVXVNNI_INLINE void vnni_fma_n2(__m256 f0, __m256 f1, const float (&xs)[N][16], int r, __m256 (&lo)[N],
+                                     __m256 (&hi)[N], std::integer_sequence<int, I...>) {
+    ((lo[I] = _mm256_fmadd_ps(f0, _mm256_broadcast_ss(&xs[I][r]), lo[I]),
+      hi[I] = _mm256_fmadd_ps(f1, _mm256_broadcast_ss(&xs[I][r]), hi[I])),
+     ...);
+}
+template <int K, int N, int R>
+EXL3_AVXVNNI_INLINE void vnni_rows_n2(const __m256i (&C)[K], const float (&xs)[N][16], __m256 (&lo)[N],
+                                      __m256 (&hi)[N], const VnniConsts& k) {
+    if constexpr (R < 16) {
+        vnni_fma_n2<N>(vnni_sums<K, R, 0>(C, k), vnni_sums<K, R, 1>(C, k), xs, R, lo, hi,
+                       std::make_integer_sequence<int, N>{});
+        vnni_rows_n2<K, N, R + 1>(C, xs, lo, hi, k);
+    }
+}
+template <int K>
+EXL3_AVXVNNI void band_vnni(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out) {
+    constexpr int W = 8 * K;
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const VnniConsts k = vnni_consts();
+    __m256 acc[8][2];
+    for (int t = 0; t < 8; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_ps();
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            __m256i C[K];
+            avx2_classes<K>(row + t * W, C);
+            __m256 lo = acc[t][0], hi = acc[t][1];
+            vnni_rows<K, 0>(C, xk, lo, hi, k);
+            acc[t][0] = lo;
+            acc[t][1] = hi;
+        }
+    }
+    for (int t = 0; t < 8; ++t) {
+        _mm256_storeu_ps(out + t * 16, acc[t][0]);
+        _mm256_storeu_ps(out + t * 16 + 8, acc[t][1]);
+    }
+}
+template <int K, int N>
+EXL3_AVXVNNI void band_vnni_n(const Exl3Part& m, const float* const* xh, int tc0, int ks0, int ks1,
+                              float* const* out) {
+    constexpr int W = 8 * K;
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const VnniConsts k = vnni_consts();
+    __m256 acc[8][2][N];
+    for (int t = 0; t < 8; ++t)
+        for (int h = 0; h < 2; ++h)
+            for (int i = 0; i < N; ++i) acc[t][h][i] = _mm256_setzero_ps();
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        alignas(32) float xs[N][16];
+        for (int i = 0; i < N; ++i) std::memcpy(xs[i], xh[i] + ks * 16, 16 * sizeof(float));
+        for (int t = 0; t < 8; ++t) {
+            __m256i C[K];
+            avx2_classes<K>(row + t * W, C);
+            if constexpr (N <= 3) {
+                __m256 lo[N], hi[N];
+                for (int i = 0; i < N; ++i) lo[i] = acc[t][0][i], hi[i] = acc[t][1][i];
+                vnni_rows_n2<K, N, 0>(C, xs, lo, hi, k);
+                for (int i = 0; i < N; ++i) acc[t][0][i] = lo[i], acc[t][1][i] = hi[i];
+            } else {
+                __m256 a[N];
+                for (int i = 0; i < N; ++i) a[i] = acc[t][0][i];
+                vnni_rows_n<K, N, 0, 0>(C, xs, a, k);
+                for (int i = 0; i < N; ++i) acc[t][0][i] = a[i], a[i] = acc[t][1][i];
+                vnni_rows_n<K, N, 1, 0>(C, xs, a, k);
+                for (int i = 0; i < N; ++i) acc[t][1][i] = a[i];
+            }
+        }
+    }
+    for (int i = 0; i < N; ++i)
+        for (int t = 0; t < 8; ++t) {
+            _mm256_storeu_ps(out[i] + t * 16, acc[t][0][i]);
+            _mm256_storeu_ps(out[i] + t * 16 + 8, acc[t][1][i]);
+        }
+}
+template <int K, int N>
+EXL3_AVXVNNI void rows_vnni_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
+                              float* const* acc) {
+    constexpr int W = 8 * K;
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const VnniConsts k = vnni_consts();
+    for (int i = 0; i < N; ++i)
+        for (int c = 16 * t0; c < 16 * t1; c += 8) _mm256_storeu_ps(acc[i] + c, _mm256_setzero_ps());
+    const int span = t1 - t0;
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        alignas(32) float xs[N][16];
+        for (int i = 0; i < N; ++i) std::memcpy(xs[i], xh[i] + ks * 16, 16 * sizeof(float));
+        for (int t = t0; t < t1; ++t) {
+            const uint32_t* w = row + (size_t) t * W;
+            const uint32_t* pf = span < 16
+                ? (row + 4 * row_words + (size_t) t * W)
+                : (t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W);
+            for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
+            __m256i C[K];
+            avx2_classes<K>(w, C);
+            if constexpr (N == 1) {
+                __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
+                vnni_rows<K, 0>(C, xs[0], lo, hi, k);
+                _mm256_storeu_ps(acc[0] + t * 16, lo);
+                _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
+            } else if constexpr (N <= 3) {
+                __m256 lo[N], hi[N];
+                for (int i = 0; i < N; ++i)
+                    lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                vnni_rows_n2<K, N, 0>(C, xs, lo, hi, k);
+                for (int i = 0; i < N; ++i)
+                    _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
+            } else {
+                __m256 a[N];
+                for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
+                vnni_rows_n<K, N, 0, 0>(C, xs, a, k);
+                for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16, a[i]), a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                vnni_rows_n<K, N, 1, 0>(C, xs, a, k);
+                for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
+            }
+        }
+    }
+}
+#endif
 
 // #188's band GEMM (decode_chunk + gemm_tile) on the AVX2 tier: a chunk of a band's byte sums decoded once into F32,
 // then TB activations x 32 columns a pass, the sums in registers (12 of the 16 with TB 3) - each column's FMAs in the
@@ -1010,6 +1193,19 @@ bool cpu_f16c() {
 #endif
     return ((r[2] >> 29) & 1u) != 0;
 }
+#if defined(EXL3_HAVE_AVXVNNI)
+bool cpu_avxvnni_exl3() {
+    static const bool ok = [] {
+        if (const char* v = std::getenv("STRATA_NO_EXL3_VNNI"); v && v[0] == '1') return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        __cpuid_count(0, 0, r[0], r[1], r[2], r[3]);
+        if (r[0] < 7) return false;
+        __cpuid_count(7, 1, r[0], r[1], r[2], r[3]);
+        return ((r[0] >> 4) & 1u) != 0;
+    }();
+    return ok;
+}
+#endif
 #endif
 
 // the tiers this CPU runs (bit t: tier t - 0 scalar, 1 AVX2 + FMA + F16C, 2 AVX-512 F/BW), and the one the lane takes:
@@ -1040,6 +1236,12 @@ void band_on(int tier, const Exl3Part& m, const float* xh, int tc0, int ks0, int
         return;
     }
     if (tier == 1) {
+#if defined(EXL3_HAVE_AVXVNNI)
+        if (cpu_avxvnni_exl3()) {
+            band_vnni<K>(m, xh, tc0, ks0, ks1, acc);
+            return;
+        }
+#endif
         band_avx2<K>(m, xh, tc0, ks0, ks1, acc);
         return;
     }
@@ -1064,6 +1266,19 @@ void band_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int t
         }
     }
     if (tier == 1 && n > 1) {
+#if defined(EXL3_HAVE_AVXVNNI)
+        if (cpu_avxvnni_exl3()) {
+            switch (n) {
+                case 2: band_vnni_n<K, 2>(m, xh, tc0, ks0, ks1, acc); return;
+                case 3: band_vnni_n<K, 3>(m, xh, tc0, ks0, ks1, acc); return;
+                case 4: band_vnni_n<K, 4>(m, xh, tc0, ks0, ks1, acc); return;
+                case 5: band_vnni_n<K, 5>(m, xh, tc0, ks0, ks1, acc); return;
+                case 6: band_vnni_n<K, 6>(m, xh, tc0, ks0, ks1, acc); return;
+                case 7: band_vnni_n<K, 7>(m, xh, tc0, ks0, ks1, acc); return;
+                default: band_vnni_n<K, 8>(m, xh, tc0, ks0, ks1, acc); return;
+            }
+        }
+#endif
         switch (n) {
             case 2: band_avx2_n<K, 2>(m, xh, tc0, ks0, ks1, acc); return;
             case 3: band_avx2_n<K, 3>(m, xh, tc0, ks0, ks1, acc); return;
@@ -1097,6 +1312,20 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
         }
     }
     if (tier == 1) {
+#if defined(EXL3_HAVE_AVXVNNI)
+        if (cpu_avxvnni_exl3()) {
+            switch (n) {
+                case 1: rows_vnni_n<K, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 2: rows_vnni_n<K, 2>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 3: rows_vnni_n<K, 3>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 4: rows_vnni_n<K, 4>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 5: rows_vnni_n<K, 5>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 6: rows_vnni_n<K, 6>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 7: rows_vnni_n<K, 7>(m, xh, ks0, ks1, t0, t1, acc); return;
+                default: rows_vnni_n<K, 8>(m, xh, ks0, ks1, t0, t1, acc); return;
+            }
+        }
+#endif
         switch (n) {
             case 1: rows_avx2_n<K, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
             case 2: rows_avx2_n<K, 2>(m, xh, ks0, ks1, t0, t1, acc); return;

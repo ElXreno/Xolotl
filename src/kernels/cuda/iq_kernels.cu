@@ -5,6 +5,10 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/exl3_layout.hpp"
+#if defined(STRATA_EXL3_CUDA)
+#include "strata/kernels/exl3_grouped.hpp"
+#endif
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -5605,6 +5609,14 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    if (is_exl3_type(gu_type) || is_exl3_type(d_type)) {
+#if defined(STRATA_EXL3_CUDA)
+        return is_exl3_type(gu_type) && is_exl3_type(d_type) && n_embd > 0 && n_ff > 0 &&
+               n_embd % 128 == 0 && n_ff % 128 == 0;
+#else
+        return false;
+#endif
+    }
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -5617,6 +5629,13 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+    if (is_exl3_type(gu_type) && is_exl3_type(d_type)) {
+        const Exl3ExpertLayout el = exl3_expert_layout(gu_type, gu_type, d_type, n_embd, n_ff);
+        L.up_off = el.up_off;
+        L.down_off = el.down_off;
+        L.bytes = el.bytes;
+        return L;
+    }
     L.gu_row = iq_row_bytes(gu_type, n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
@@ -6584,6 +6603,23 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups, const NativeExpertLora* lora) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+#if defined(STRATA_EXL3_CUDA)
+    if (is_exl3_type(L.gu_type)) {
+        const bool keep_h = lora && lora->a_d && lora->ent_lo < lora->ent_hi && std::getenv("GLM_LORA_NO_DOWN") == nullptr;
+        exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups, keep_h);
+        if (keep_h) {
+            const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
+            const size_t fa = (f + 255) & ~(size_t) 255;
+            const float* h = (const float*) ((const uint8_t*) scratch + 2 * fa);
+            lora_down_kernel<<<(unsigned) (lora->ent_hi - lora->ent_lo), 256, 0, (cudaStream_t) stream>>>(
+                lora->ent_exp, ent_dst, lora->a_d, lora->b_d, h, L.n_ff, L.n_embd, lora->n_experts,
+                (int32_t) lora->ent_lo, (int32_t) lora->ent_hi, out);
+            check("native_expert_grouped/exl3 lora down");
+        }
+        return;
+    }
+#endif
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;

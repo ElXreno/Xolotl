@@ -14,6 +14,7 @@
 #include "ggml.h"   // ggml_row_size / ggml_type_name / quantize (the expert sidecar, --build-shadow)
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/ptq1_0.hpp"
+#include "strata/kernels/exl3_layout.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -209,6 +210,35 @@ void ck(cudaError_t e, const char* what) {
         std::fprintf(stderr, "ds4_moe: %s: %s\n", what, cudaGetErrorString(e));
         std::abort();
     }
+}
+
+static bool geom_has_exl3(const Ds41MoeGeom& g) {
+    if (strata::kernels::is_exl3_type(g.gu_type) || strata::kernels::is_exl3_type(g.d_type)) return true;
+    for (int t : g.cls_gu) if (strata::kernels::is_exl3_type(t)) return true;
+    for (int t : g.gate_types) if (strata::kernels::is_exl3_type(t)) return true;
+    return false;
+}
+
+static size_t gpu_act_col_bytes(const Ds41MoeGeom& g) {
+    return geom_has_exl3(g) ? (size_t) g.n_embd * sizeof(float)
+                            : strata::kernels::native_q8_1_bytes((int) g.n_embd, 1);
+}
+
+static void prepare_gpu_act(const Ds41MoeGeom& g, const float* x_dev, void* dst, int nt, cudaStream_t s) {
+    if (geom_has_exl3(g)) {
+        ck(cudaMemcpyAsync(dst, x_dev, (size_t) nt * (size_t) g.n_embd * sizeof(float),
+                           cudaMemcpyDeviceToDevice, s), "exl3 act d2d");
+        return;
+    }
+    if (nt <= 8) {
+        strata::kernels::native_quantize_q8_1(x_dev, dst, (int) g.n_embd, nt, s);
+        return;
+    }
+    const size_t col = strata::kernels::native_q8_1_bytes((int) g.n_embd, 1);
+    for (int c0 = 0; c0 < nt; c0 += 8)
+        strata::kernels::native_quantize_q8_1(x_dev + (size_t) c0 * (size_t) g.n_embd,
+                                              (uint8_t*) dst + (size_t) c0 * col,
+                                              (int) g.n_embd, std::min(8, nt - c0), s);
 }
 
 /// The five metadata arrays of ONE grouped launch sit in a region of the pinned h_meta block at `b`:
@@ -1499,7 +1529,6 @@ std::vector<char> vram_head(const Ds41MoeImpl& im, const std::vector<std::pair<i
 bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
     const int64_t H = im.g.n_embd, K = im.g.top_k, NX = im.g.n_experts, layer = r.j_layer;
     const int n = r.j_n;
-    const size_t col = strata::kernels::native_q8_1_bytes((int) H, 1);
     auto al16 = [](size_t v) { return (v + 15) & ~(size_t) 15; };
     std::vector<int32_t> ents, cof;   // ents: compact entry ids (ctok * K + k); cof: block token -> compact row
     std::vector<int32_t> src_e;       // compact entry id -> the job's entry id
@@ -1704,10 +1733,8 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
 #endif
             // native_expert_grouped (MMVQ) over the class's entries: groups = runs of one expert
             if (!xq_done) {
-                launch([=, &r]() {
-                    for (int c0 = 0; c0 < m; c0 += 8)
-                        strata::kernels::native_quantize_q8_1((const float*) dx + (size_t) c0 * (size_t) H, (uint8_t*) r.d_xq + (size_t) c0 * col,
-                                                              (int) H, std::min(8, m - c0), r.s);
+                launch([=, &r, &im]() {
+                    prepare_gpu_act(im.g, (const float*) dx, r.d_xq, m, r.s);
                 });
                 xq_done = true;
             }
@@ -1838,8 +1865,8 @@ void remote_worker(Ds41MoeImpl& im, RemoteTier& r) {
         if (cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&w_meta, 64) == cudaSuccess &&
             cudaMemcpy(w_meta, &p, 8, cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMemcpy((uint8_t*) w_meta + 16, meta, sizeof(meta), cudaMemcpyHostToDevice) == cudaSuccess &&
-            cudaMalloc(&w_xq, strata::kernels::native_q8_1_bytes((int) H, 1)) == cudaSuccess &&
-            cudaMemset(w_xq, 0, strata::kernels::native_q8_1_bytes((int) H, 1)) == cudaSuccess &&
+            cudaMalloc(&w_xq, gpu_act_col_bytes(im.g)) == cudaSuccess &&
+            cudaMemset(w_xq, 0, gpu_act_col_bytes(im.g)) == cudaSuccess &&
             cudaMalloc(&w_scr, strata::kernels::native_expert_scratch_bytes(1, im.g.n_ff)) == cudaSuccess &&
             cudaMalloc(&w_out, (size_t) H * 4) == cudaSuccess)
             w_cls = im.g.cls(wl, we);
@@ -1908,7 +1935,7 @@ bool remote_build(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>
     const int64_t NEB = (int64_t) RemoteTier::kRB * K;
     ck(cudaStreamCreateWithFlags(&r.s, cudaStreamNonBlocking), "remote: stream");
     ck(cudaMalloc(&r.d_x, (size_t) RemoteTier::kRB * (size_t) H * 4), "remote: d_x");
-    ck(cudaMalloc(&r.d_xq, (size_t) RemoteTier::kRB * strata::kernels::native_q8_1_bytes((int) H, 1)), "remote: d_xq");
+    ck(cudaMalloc(&r.d_xq, (size_t) RemoteTier::kRB * gpu_act_col_bytes(im.g)), "remote: d_xq");
     ck(cudaMalloc(&r.d_parts, (size_t) NEB * (size_t) H * 4), "remote: d_parts");
     ck(cudaMalloc(&r.d_scratch, strata::kernels::native_expert_scratch_bytes(NEB, im.g.n_ff)), "remote: d_scratch");
     ck(cudaMalloc(&r.d_meta, RemoteTier::kRMeta), "remote: d_meta");
@@ -3111,8 +3138,8 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     ck(cudaMalloc(&gp.d_x, (size_t) kMaxTok * H4), "d_x");
     // d_xq: kMaxTok q8_1 rows.  native_q8_1_bytes (like the quantizer) takes at most 8 columns, so size one column
     // and check the layout is per-column contiguous - quantize_rows_q8_1 steps through > 8 rows on that
-    const size_t xq_col = strata::kernels::native_q8_1_bytes((int) geom.n_embd, 1);
-    if (strata::kernels::native_q8_1_bytes((int) geom.n_embd, 8) != 8 * xq_col) {
+    const size_t xq_col = gpu_act_col_bytes(geom);
+    if (!geom_has_exl3(geom) && strata::kernels::native_q8_1_bytes((int) geom.n_embd, 8) != 8 * xq_col) {
         err = "q8_1 layout is not per-column contiguous";
         return false;
     }
@@ -4946,15 +4973,15 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         part_wait();
         if (x_dev && x_host && !x_host_always) {   // run_to_dev with both copies (STRATA_X_DEV): no copy either way
             if (nk > 0) std::memcpy(gp.h_x, x_host, (size_t) H * 4);
-            strata::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, gp.s);
+            prepare_gpu_act(im.g, (const float*) x_dev, gp.d_xq, 1, gp.s);
         } else if (x_dev && nk == 0 && !x_host_always) {
-            strata::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, gp.s);
+            prepare_gpu_act(im.g, (const float*) x_dev, gp.d_xq, 1, gp.s);
         } else if (read_first && x_dev && !x_host_always) {
             if (!gp.ev_x) ck(cudaEventCreateWithFlags(&gp.ev_x, cudaEventDisableTiming), "ev_x");
             ck(cudaMemcpyAsync(gp.h_x, x_dev, (size_t) H * 4, cudaMemcpyDeviceToHost, gp.s), "x d2h");
             ck(cudaEventRecord(gp.ev_x, gp.s), "record x");
             x_wait = true;
-            strata::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, gp.s);
+            prepare_gpu_act(im.g, (const float*) x_dev, gp.d_xq, 1, gp.s);
         } else {
             if (x_dev) {
                 ck(cudaMemcpyAsync(gp.h_x, x_dev, (size_t) H * 4, cudaMemcpyDeviceToHost, gp.s), "x d2h");
@@ -4963,7 +4990,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
                 std::memcpy(gp.h_x, x_host, (size_t) H * 4);
             }
             ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
-            strata::kernels::native_quantize_q8_1((const float*) gp.d_x, gp.d_xq, (int) H, 1, gp.s);
+            prepare_gpu_act(im.g, (const float*) gp.d_x, gp.d_xq, 1, gp.s);
         }
         ck(cudaEventRecord(gp.ev[0], gp.s), "record activation");
     };
@@ -6075,7 +6102,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
 /// per call (MAX_NCOLS), so a wider call steps through them 8 at a time.  The columns are contiguous (init checks the
 /// layout) and every 32-element block lies inside one column, so the bytes are those of one call; nt <= 8 is the
 /// single call it always was.
-void quantize_rows_q8_1(const float* x, void* xq, int64_t H, int nt, cudaStream_t s) {
+[[maybe_unused]] void quantize_rows_q8_1(const float* x, void* xq, int64_t H, int nt, cudaStream_t s) {
     if (nt <= 8) { strata::kernels::native_quantize_q8_1(x, xq, (int) H, nt, s); return; }
     const size_t col = strata::kernels::native_q8_1_bytes((int) H, 1);
     for (int c0 = 0; c0 < nt; c0 += 8)
@@ -6162,7 +6189,7 @@ bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const
     for (int t = 0; t < nt; ++t)
         cpu::native_quant_act(f, gp.h_x + (size_t) t * H, im.nact_n.data() + (size_t) t * im.f.act_bytes);
     ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
-    quantize_rows_q8_1((const float*) gp.d_x, gp.d_xq, H, nt, gp.s);   // > 8 rows: 8 per quantizer call
+    prepare_gpu_act(im.g, (const float*) gp.d_x, gp.d_xq, nt, gp.s);
 
     // ---- one grouped launch per GPU class (hits, PCIe), groups = distinct experts, entries = their tokens ----
     auto launch = [&](int want) {
@@ -6710,9 +6737,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // ---- activations: q8_1 rows for the card (one per token); the pool's per-class quant runs with its jobs ----
     std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
     ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
-    quantize_rows_q8_1((const float*) gp.d_x, gp.d_xq, H, nt, gp.s);   // > 8 rows: 8 per quantizer call
+    prepare_gpu_act(im.g, (const float*) gp.d_x, gp.d_xq, nt, gp.s);
     if (im.fdef.on) {   // STRATA_FILE_DEFER: this layer's q8_1 rows, for the next call's run of the deferred experts
-        const size_t xq_col = strata::kernels::native_q8_1_bytes((int) H, 1);
+        const size_t xq_col = gpu_act_col_bytes(im.g);
         void*& dq = gp.d_xq_def[im.fdef.par];
         if (!dq) ck(cudaMalloc(&dq, (size_t) kMaxTok * xq_col), "d_xq_def");
         ck(cudaMemcpyAsync(dq, gp.d_xq, (size_t) nt * xq_col, cudaMemcpyDeviceToDevice, gp.s), "xq def copy");
@@ -8188,7 +8215,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         gp.c_tok = n;
         const int64_t ne = (int64_t) n * K;
         if (!wide) ck(cudaMalloc(&gp.c_x, (size_t) n * (size_t) H * 4), "c_x");
-        if (!wide) ck(cudaMalloc(&gp.c_xq, (size_t) n * strata::kernels::native_q8_1_bytes((int) H, 1)), "c_xq");   // its ncols <= 8
+        if (!wide) ck(cudaMalloc(&gp.c_xq, (size_t) n * gpu_act_col_bytes(im.g)), "c_xq");
         ck(cudaMalloc(&gp.c_parts, (size_t) ne * (size_t) H * 4), "c_parts");
         if (!wide) gpu_ensure_scratch(gp, ne, im.g.n_ff);
         // c_dst + r0 is the MMQ down product's `ids`, and MMQ reads up to 127 ids past a run's last entry: for the run
@@ -8203,7 +8230,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     } else if (!wide) {   // a classic call after wide ones: the buffers they left out, at the c_tok capacity
         const int64_t T = gp.c_tok;
         if (!gp.c_x) ck(cudaMalloc(&gp.c_x, (size_t) T * (size_t) H * 4), "c_x");
-        if (!gp.c_xq) ck(cudaMalloc(&gp.c_xq, (size_t) T * strata::kernels::native_q8_1_bytes((int) H, 1)), "c_xq");
+        if (!gp.c_xq) ck(cudaMalloc(&gp.c_xq, (size_t) T * gpu_act_col_bytes(im.g)), "c_xq");
         gpu_ensure_scratch(gp, NE, im.g.n_ff);
         if (!gp.c_out) ck(cudaMalloc(&gp.c_out, (size_t) T * (size_t) H * 4), "c_out");
     }
@@ -8368,15 +8395,13 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     // ---- activations (the first class pass only) ----
     const float* XD = wide ? x_dev : (const float*) gp.c_x;   // the input rows on the card
     if (first_pass && !wide) ck(cudaMemcpyAsync(gp.c_x, x_host, (size_t) n * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "c_x h2d");
-    const size_t xq_col = strata::kernels::native_q8_1_bytes((int) H, 1);
-    if (first_pass && strata::kernels::native_q8_1_bytes((int) H, 8) != 8 * xq_col) {
+    const size_t xq_col = gpu_act_col_bytes(im.g);
+    if (first_pass && !geom_has_exl3(im.g) && strata::kernels::native_q8_1_bytes((int) H, 8) != 8 * xq_col) {
         std::fprintf(stderr, "ds4_moe: run_chunk: q8_1 layout is not per-column contiguous\n");
         return false;
     }
-    auto quantize_xq = [&]() {   // the MMVQ quantizer takes <= 8 columns per call; columns are contiguous per token, so step through them
-        for (int c0 = 0; c0 < n; c0 += 8)
-            strata::kernels::native_quantize_q8_1(XD + (size_t) c0 * (size_t) H, (uint8_t*) gp.c_xq + (size_t) c0 * xq_col,
-                                                  (int) H, std::min(8, n - c0), gp.s);
+    auto quantize_xq = [&]() {
+        prepare_gpu_act(im.g, XD, gp.c_xq, n, gp.s);
     };
     if (first_pass) gp.c_xq_ok = false;
     if (first_pass && !wide) {
@@ -9221,7 +9246,7 @@ static void hit_kernels(Ds41MoeImpl& im, int64_t layer, const int32_t* ids_dev, 
     else
         strata::kernels::decode_hit_dispatch(ids_dev, gp.d_rtab + (size_t) layer * (size_t) NX, (int) K, (int) NX,
                                              (unsigned long long*) (dm + kHitPtr), (int32_t*) (dm + kHitNg), ds, armed, par);
-    strata::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, ds);
+    prepare_gpu_act(im.g, (const float*) x_dev, gp.d_xq, 1, ds);
     if (split) {
         ck(cudaEventRecord(gp.ev_hfork, ds), "hit fork");
         ck(cudaStreamWaitEvent(gp.s_hit2, gp.ev_hfork, 0), "hit fork");
@@ -11470,6 +11495,219 @@ void Ds41FileBlobs::read_range_cap(int64_t layer, int64_t expert, uint64_t lo, u
     }
     if (mpol == 1 || mpol == 2) inflight[to_m ? 1 : 0] -= nb;
     if (bb) give_bounce(bb);
+}
+
+Ds41Exl3Blobs::Ds41Exl3Blobs(std::string path) : path_(std::move(path)) {}
+
+Ds41Exl3Blobs::~Ds41Exl3Blobs() {
+    for (uint8_t* p : ball_) ds41_sys::aligned_free(p);
+    if (dfd_ >= 0) ds41_sys::close(dfd_);
+    if (fd_ >= 0) ds41_sys::close(fd_);
+}
+
+uint8_t* Ds41Exl3Blobs::take_bounce() const {
+    {
+        std::lock_guard<std::mutex> lk(bmu_);
+        if (!bfree_.empty()) {
+            uint8_t* p = bfree_.back();
+            bfree_.pop_back();
+            return p;
+        }
+    }
+    void* p = nullptr;
+    if (ds41_sys::posix_memalign(&p, 4096, scratch_) != 0) return nullptr;
+    std::lock_guard<std::mutex> lk(bmu_);
+    ball_.push_back((uint8_t*) p);
+    return (uint8_t*) p;
+}
+
+void Ds41Exl3Blobs::give_bounce(uint8_t* p) const {
+    std::lock_guard<std::mutex> lk(bmu_);
+    bfree_.push_back(p);
+}
+
+bool Ds41Exl3Blobs::open(std::string& err) {
+    if (fd_ >= 0) return true;
+    const int f = ds41_sys::open(path_.c_str(), O_RDONLY);
+    if (f < 0) { err = "Ds41Exl3Blobs: cannot open " + path_; return false; }
+    ds41_sys::Stat st{};
+    if (ds41_sys::fstat(f, &st) != 0 || (uint64_t) st.st_size < sizeof(strata::kernels::Exl3PackHeader)) {
+        ds41_sys::close(f);
+        err = "Ds41Exl3Blobs: cannot stat or truncated " + path_;
+        return false;
+    }
+    strata::kernels::Exl3PackHeader hdr{};
+    if (ds41_sys::pread(f, &hdr, sizeof(hdr), 0) != (ssize_t) sizeof(hdr)) {
+        ds41_sys::close(f);
+        err = "Ds41Exl3Blobs: failed to read header";
+        return false;
+    }
+    if (std::memcmp(hdr.magic, strata::kernels::kExl3PackMagic, 8) != 0 ||
+        hdr.version != strata::kernels::kExl3PackVersion ||
+        hdr.codebook != (uint32_t) strata::kernels::kExl3CodebookMul1) {
+        ds41_sys::close(f);
+        err = "Ds41Exl3Blobs: bad header magic, version, or codebook";
+        return false;
+    }
+    if (hdr.n_layers <= 0 || hdr.n_experts <= 0 || hdr.n_embd <= 0 || hdr.n_ff <= 0 ||
+        hdr.n_embd % 128 != 0 || hdr.n_ff % 128 != 0 || hdr.top_k <= 0) {
+        ds41_sys::close(f);
+        err = "Ds41Exl3Blobs: invalid geometry";
+        return false;
+    }
+    const size_t total = (size_t) (hdr.n_layers * hdr.n_experts);
+    const size_t tab_bytes = total * sizeof(strata::kernels::Exl3PackEntry);
+    if (hdr.table_off + tab_bytes > (uint64_t) st.st_size) {
+        ds41_sys::close(f);
+        err = "Ds41Exl3Blobs: entry table truncated";
+        return false;
+    }
+    std::vector<strata::kernels::Exl3PackEntry> tab(total);
+    size_t got = 0;
+    while (got < tab_bytes) {
+        const ssize_t r = ds41_sys::pread(f, (uint8_t*) tab.data() + got, tab_bytes - got,
+                                          (int64_t) (hdr.table_off + got));
+        if (r <= 0) {
+            ds41_sys::close(f);
+            err = "Ds41Exl3Blobs: short read on entry table";
+            return false;
+        }
+        got += (size_t) r;
+    }
+    g_ = Ds41MoeGeom();
+    g_.n_embd = hdr.n_embd;
+    g_.n_ff = hdr.n_ff;
+    g_.n_layers = hdr.n_layers;
+    g_.n_experts = hdr.n_experts;
+    g_.top_k = hdr.top_k;
+    g_.swiglu_limit = (hdr.swiglu_limit > 0.0f && std::isfinite(hdr.swiglu_limit))
+                          ? hdr.swiglu_limit
+                          : std::numeric_limits<float>::infinity();
+    g_.eclass.assign(total, 0);
+    off_.assign(total, 0);
+    bytes_.assign(total, 0);
+    max_ = 0;
+    std::map<std::pair<int, int>, int> cid;
+    for (size_t i = 0; i < total; ++i) {
+        const auto& e = tab[i];
+        if (e.k_gate != e.k_up || e.k_gate < 1 || e.k_gate > 8 || e.k_down < 1 || e.k_down > 8) {
+            ds41_sys::close(f);
+            err = "Ds41Exl3Blobs: unsupported K at expert " + std::to_string(i);
+            return false;
+        }
+        const int gt = strata::kernels::exl3_type_for_bits(e.k_gate);
+        const int dt = strata::kernels::exl3_type_for_bits(e.k_down);
+        const auto el = strata::kernels::exl3_expert_layout(gt, gt, dt, hdr.n_embd, hdr.n_ff);
+        if (e.bytes != el.bytes || (e.off & 4095u) != 0 ||
+            e.off + (((uint64_t) e.bytes + 4095u) & ~4095ull) > (uint64_t) st.st_size) {
+            ds41_sys::close(f);
+            err = "Ds41Exl3Blobs: bad offset or size at expert " + std::to_string(i);
+            return false;
+        }
+        auto it = cid.find({gt, dt});
+        if (it == cid.end()) {
+            it = cid.emplace(std::make_pair(gt, dt), (int) g_.cls_gu.size()).first;
+            g_.cls_gu.push_back(gt);
+            g_.cls_d.push_back(dt);
+        }
+        g_.eclass[i] = (int16_t) it->second;
+        off_[i] = e.off;
+        bytes_[i] = e.bytes;
+        max_ = std::max<size_t>(max_, e.bytes);
+    }
+    g_.gu_type = g_.cls_gu[0];
+    g_.d_type = g_.cls_d[0];
+    ds41_sys::posix_fadvise(f, 0, 0, POSIX_FADV_RANDOM);
+    fd_ = f;
+    const char* dv = std::getenv("STRATA_BLOB_DIRECT");
+    direct_ok_ = !(dv && dv[0] == '0');
+    dfd_ = direct_ok_ ? ds41_sys::open(path_.c_str(), O_RDONLY | O_DIRECT) : -1;
+    direct_ok_ = dfd_ >= 0;
+    const char* pdv = std::getenv("STRATA_DECODE_DIRECT");
+    part_direct_ = !(pdv && pdv[0] == '0');
+    scratch_ = ((max_ + 4095u) & ~(size_t) 4095u) + 8192u;
+    return true;
+}
+
+size_t Ds41Exl3Blobs::expert_bytes(int64_t l, int64_t e) const {
+    return (size_t) bytes_[(size_t) (l * g_.n_experts + e)];
+}
+
+size_t Ds41Exl3Blobs::blob_bytes(int64_t l) const {
+    size_t m = 0;
+    for (int64_t e = 0; e < g_.n_experts; ++e) m = std::max(m, expert_bytes(l, e));
+    return m;
+}
+
+bool Ds41Exl3Blobs::read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const {
+    if (dfd_ < 0 || !scratch || n == 0) return false;
+    const uint64_t a0 = off & ~4095ull;
+    const size_t lead = (size_t) (off - a0);
+    const size_t want = (lead + n + 4095u) & ~(size_t) 4095u;
+    if (want > scratch_bytes) return false;
+    size_t got = 0;
+    while (got < want) {
+        const ssize_t k = ds41_sys::pread(dfd_, scratch + got, want - got, (int64_t) (a0 + got));
+        if (k <= 0) return false;
+        got += (size_t) k;
+    }
+    std::memcpy(dst, scratch + lead, n);
+    return true;
+}
+
+void Ds41Exl3Blobs::read(int64_t layer, int64_t expert, uint8_t* dst) const {
+    const size_t i = (size_t) (layer * g_.n_experts + expert);
+    pread_all(fd_, dst, off_[i], bytes_[i]);
+}
+
+void Ds41Exl3Blobs::read_staged(int64_t layer, int64_t expert, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const {
+    const size_t i = (size_t) (layer * g_.n_experts + expert);
+    if (direct_ok_ && read_direct(off_[i], bytes_[i], dst, scratch, scratch_bytes)) return;
+    pread_all(fd_, dst, off_[i], bytes_[i]);
+}
+
+void Ds41Exl3Blobs::advise(int64_t layer, int64_t expert) const {
+    const size_t i = (size_t) (layer * g_.n_experts + expert);
+    ds41_sys::posix_fadvise(fd_, (int64_t) off_[i], (int64_t) bytes_[i], POSIX_FADV_WILLNEED);
+}
+
+void Ds41Exl3Blobs::read_part_cap(int64_t layer, int64_t expert, int part, int nparts, uint8_t* dst, size_t cap) const {
+    const size_t i = (size_t) (layer * g_.n_experts + expert);
+    const uint64_t total = bytes_[i];
+    uint64_t lo = total * (uint64_t) part / (uint64_t) nparts;
+    uint64_t hi = total * (uint64_t) (part + 1) / (uint64_t) nparts;
+    lo &= ~(uint64_t) 4095u;
+    if (part + 1 < nparts) hi &= ~(uint64_t) 4095u;
+    else hi = total;
+    read_range_cap(layer, expert, lo, hi, part, nparts, dst, cap);
+}
+
+void Ds41Exl3Blobs::read_range_cap(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts,
+                                   uint8_t* dst, size_t cap) const {
+    (void) part; (void) nparts;
+    if (lo >= hi) return;
+    const size_t i = (size_t) (layer * g_.n_experts + expert);
+    const uint64_t base = off_[i];
+    if (part_direct_ && direct_ok_) {
+        const uint64_t hr = (hi + 4095u) & ~(uint64_t) 4095u;
+        if (cap >= hr && (lo & 4095u) == 0 && (((uintptr_t) (dst + lo)) & 4095u) == 0) {
+            const uint64_t want = hr - lo;
+            uint64_t got = 0;
+            while (got < want) {
+                const ssize_t k = ds41_sys::pread(dfd_, dst + lo + got, (size_t) (want - got),
+                                                  (int64_t) (base + lo + got));
+                if (k <= 0) break;
+                got += (size_t) k;
+            }
+            if (got == want) return;
+        }
+        if (uint8_t* bb = take_bounce()) {
+            const bool ok = read_direct(base + lo, (size_t) (hi - lo), dst + lo, bb, scratch_);
+            give_bounce(bb);
+            if (ok) return;
+        }
+    }
+    pread_all(fd_, dst + lo, base + lo, hi - lo);
 }
 
 std::vector<std::pair<int32_t, int32_t>> ds41_read_ranked(const std::string& path, std::string& err) {

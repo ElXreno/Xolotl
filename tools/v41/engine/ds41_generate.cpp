@@ -97,7 +97,7 @@ using namespace strata::v41;
 namespace {
 
 struct Args {
-    std::string model, ids_csv, ids_file, rank, dump_logits, dump_last;
+    std::string model, exl3_experts, ids_csv, ids_file, rank, dump_logits, dump_last;
     std::string pool_cores, host_core;
     std::vector<int> pool_cpu_ids;
     bool help = false;
@@ -298,6 +298,7 @@ bool parse(int argc, char ** argv, Args & a) {
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (k == "--help" || k == "-h") a.help = true;
         else if (k == "-m" || k == "--model") a.model = next();
+        else if (k == "--exl3-experts") a.exl3_experts = next();
         else if (k == "--ids") a.ids_csv = next();
         else if (k == "--ids-file") a.ids_file = next();
         else if (k == "-n" || k == "--n-predict") a.n_predict = std::atoi(next().c_str());
@@ -853,9 +854,27 @@ int main(int argc, char ** argv) {
                 if (d != head_cuda_device) split_devs.push_back(d);
         }
     }
-    Ds41FileBlobs src(a.model);
-    if (!src.open(err)) { std::fprintf(stderr, "ds41_generate: experts: %s\n", err.c_str()); return 1; }
-    const Ds41MoeGeom & TG = src.geom();
+    if (a.exl3_experts.empty()) {
+        if (const char * ev = std::getenv("STRATA_EXL3_EXPERTS"); ev && *ev) a.exl3_experts = ev;
+    }
+    std::unique_ptr<Ds41FileBlobs> gguf_src;
+    std::unique_ptr<Ds41Exl3Blobs> exl3_src;
+    Ds41BlobSource * src_ptr = nullptr;
+    const Ds41MoeGeom * tg_ptr = nullptr;
+    if (!a.exl3_experts.empty()) {
+        exl3_src = std::make_unique<Ds41Exl3Blobs>(a.exl3_experts);
+        if (!exl3_src->open(err)) { std::fprintf(stderr, "ds41_generate: exl3 experts: %s\n", err.c_str()); return 1; }
+        src_ptr = exl3_src.get();
+        tg_ptr = &exl3_src->geom();
+        std::fprintf(stderr, "ds41_generate: routed experts from EXL3 pack %s (%zu classes, max %.2f MiB/expert)\n",
+                     a.exl3_experts.c_str(), tg_ptr->cls_gu.size(), exl3_src->blob_bytes() / 1048576.0);
+    } else {
+        gguf_src = std::make_unique<Ds41FileBlobs>(a.model);
+        if (!gguf_src->open(err)) { std::fprintf(stderr, "ds41_generate: experts: %s\n", err.c_str()); return 1; }
+        src_ptr = gguf_src.get();
+        tg_ptr = &gguf_src->geom();
+    }
+    const Ds41MoeGeom & TG = *tg_ptr;
     Ds41MoeConfig mc;
     mc.cpu_only = a.experts == "cpu" || (be && ggml_backend_is_cpu(be));
     // slots=0 sizes the VRAM cache from free GiB at seed time (slot_gib); the full expert count made the byte budget huge.
@@ -908,7 +927,7 @@ int main(int argc, char ** argv) {
         }
     }
     Ds41Pipeline pipe;
-    if (!ds41_build_pipeline(a.model, a.layer_split, split_devs, head_cuda_device, a.vram_margin_gib, stage_pcie_fracs, dc, mc, src,
+    if (!ds41_build_pipeline(a.model, a.layer_split, split_devs, head_cuda_device, a.vram_margin_gib, stage_pcie_fracs, dc, mc, *src_ptr, TG,
                             pipe, err)) {
         std::fprintf(stderr, "ds41_generate: pipeline: %s\n", err.c_str());
         return 1;
@@ -2400,6 +2419,7 @@ int main(int argc, char ** argv) {
             if (!a.engram_hot.empty()) inputs.push_back(a.engram_hot);
             if (!a.rank.empty()) inputs.push_back(a.rank);
             if (!a.prune.empty()) inputs.push_back(a.prune);
+            if (!a.exl3_experts.empty()) inputs.push_back(a.exl3_experts);
             for (const auto & l : a.loras) inputs.push_back(l.path);
             if (dsp_path) inputs.push_back(dsp_path);
             std::vector<std::string> environment;

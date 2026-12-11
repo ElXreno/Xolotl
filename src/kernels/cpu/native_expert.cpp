@@ -14,6 +14,8 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include "strata/kernels/cpu/iq3_one.hpp"
+#include "strata/kernels/exl3_layout.hpp"
+#include "strata/dsv41/exl3_cpu.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -223,6 +225,32 @@ bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
+    if (is_exl3_type(gu_type) || is_exl3_type(d_type)) {
+        if (!is_exl3_type(gu_type) || !is_exl3_type(d_type) || n_embd <= 0 || n_ff <= 0 ||
+            n_embd % 128 != 0 || n_ff % 128 != 0) {
+            err = "native experts: unsupported EXL3 expert geometry or types";
+            return false;
+        }
+        const Exl3ExpertLayout el = exl3_expert_layout(gu_type, gu_type, d_type, n_embd, n_ff);
+        f.gu_type = gu_type;
+        f.d_type = d_type;
+        f.gu_act = kExl3TypeBase;
+        f.d_act = kExl3TypeBase;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.gu_row = 0;
+        f.d_row = 0;
+        f.up_off = el.up_off;
+        f.down_off = el.down_off;
+        f.bytes = el.bytes;
+        f.act_bytes = (size_t) n_embd * sizeof(float);
+        f.h_bytes = (size_t) n_ff * sizeof(float);
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: EXL3 activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
@@ -278,6 +306,19 @@ bool native_fmt3(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t
                  std::string& err) {
     if (!native_fmt(gate_type, d_type, n_embd, n_ff, f, err)) return false;
     if (up_type == gate_type) return true;
+    if (is_exl3_type(gate_type)) {
+        if (!is_exl3_type(up_type)) {
+            err = "native experts: EXL3 gate requires EXL3 up";
+            return false;
+        }
+        const Exl3ExpertLayout el = exl3_expert_layout(gate_type, up_type, d_type, n_embd, n_ff);
+        f.up_type = up_type;
+        f.up_row = 0;
+        f.up_off = el.up_off;
+        f.down_off = el.down_off;
+        f.bytes = el.bytes;
+        return true;
+    }
     const ggml_type_traits_cpu* tu = traits(up_type);
     if (tu == nullptr || tu->vec_dot == nullptr) {
         err = "native experts: ggml-cpu has no dot product for type " + std::to_string(up_type);
@@ -402,6 +443,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+    if (f.gu_act == kExl3TypeBase) { std::memcpy(dst, x, f.act_bytes); return; }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act)->from_float(x, dst, f.n_embd);
@@ -415,6 +457,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+    if (f.d_act == kExl3TypeBase) { std::memcpy(dst, h, f.h_bytes); return; }
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act)->from_float(h, dst, f.n_ff);
@@ -525,6 +568,69 @@ void native_gu_rows_act(const NativeFmt& f, const uint8_t* blob, const void* con
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (is_exl3_type(f.gu_type)) {
+        if (r1 <= r0 || nt <= 0) return;
+        namespace ec = strata::dsv41k::cpu;
+        const int n_in = (int) f.n_embd, n_out = (int) f.n_ff;
+        const Exl3ExpertLayout el = exl3_expert_layout(f.gu_type, f.up_type, f.d_type, f.n_embd, f.n_ff);
+        const ec::Exl3Part gp{(const uint32_t*) (blob + el.trellis[0]), (const uint16_t*) (blob + el.suh[0]),
+                              (const uint16_t*) (blob + el.svh[0]), n_in, n_out, el.K[0]};
+        const ec::Exl3Part up{(const uint32_t*) (blob + el.trellis[1]), (const uint16_t*) (blob + el.suh[1]),
+                              (const uint16_t*) (blob + el.svh[1]), n_in, n_out, el.K[1]};
+        const int ks1 = n_in / 16;
+        const int c_lo = (r0 / 128) * 128;
+        const int c_hi = ((r1 + 127) / 128) * 128;
+        const int span = c_hi - c_lo;
+        thread_local std::vector<float> xhg_buf, xhu_buf, acc_g_buf, acc_u_buf;
+        for (int t0 = 0; t0 < nt; t0 += ec::kExl3CpuMaxN) {
+            const int nb = std::min(ec::kExl3CpuMaxN, nt - t0);
+            xhg_buf.resize((size_t) nb * (size_t) n_in);
+            xhu_buf.resize((size_t) nb * (size_t) n_in);
+            acc_g_buf.resize((size_t) nb * (size_t) span);
+            acc_u_buf.resize((size_t) nb * (size_t) span);
+            const float* xhg_p[ec::kExl3CpuMaxN];
+            const float* xhu_p[ec::kExl3CpuMaxN];
+            float* ag_p[ec::kExl3CpuMaxN];
+            float* au_p[ec::kExl3CpuMaxN];
+            float xsum_g[ec::kExl3CpuMaxN], xsum_u[ec::kExl3CpuMaxN];
+            for (int i = 0; i < nb; ++i) {
+                float* g_dst = xhg_buf.data() + (size_t) i * (size_t) n_in;
+                float* u_dst = xhu_buf.data() + (size_t) i * (size_t) n_in;
+                xsum_g[i] = ec::exl3_cpu_prepare(gp, (const float*) act[t0 + i], g_dst);
+                xsum_u[i] = ec::exl3_cpu_prepare(up, (const float*) act[t0 + i], u_dst);
+                xhg_p[i] = g_dst;
+                xhu_p[i] = u_dst;
+                ag_p[i] = acc_g_buf.data() + (size_t) i * (size_t) span - c_lo;
+                au_p[i] = acc_u_buf.data() + (size_t) i * (size_t) span - c_lo;
+            }
+            if (span == 128) {
+                float* ag1[ec::kExl3CpuMaxN];
+                float* au1[ec::kExl3CpuMaxN];
+                for (int i = 0; i < nb; ++i) {
+                    ag1[i] = acc_g_buf.data() + (size_t) i * 128;
+                    au1[i] = acc_u_buf.data() + (size_t) i * 128;
+                }
+                ec::exl3_cpu_band_acc_n(gp, xhg_p, nb, c_lo, 0, ks1, ag1);
+                ec::exl3_cpu_band_acc_n(up, xhu_p, nb, c_lo, 0, ks1, au1);
+            } else {
+                ec::exl3_cpu_rows_acc_cols_n(gp, xhg_p, nb, 0, ks1, c_lo, c_hi, ag_p);
+                ec::exl3_cpu_rows_acc_cols_n(up, xhu_p, nb, 0, ks1, c_lo, c_hi, au_p);
+            }
+            alignas(64) float yg[128], yu[128];
+            for (int c0 = c_lo; c0 < c_hi; c0 += 128) {
+                const int lo = std::max(r0, c0), hi = std::min(r1, c0 + 128);
+                for (int i = 0; i < nb; ++i) {
+                    ec::exl3_cpu_band_out(gp, acc_g_buf.data() + (size_t) i * (size_t) span + (c0 - c_lo), xsum_g[i], c0, yg);
+                    ec::exl3_cpu_band_out(up, acc_u_buf.data() + (size_t) i * (size_t) span + (c0 - c_lo), xsum_u[i], c0, yu);
+                    for (int r = lo; r < hi; ++r) {
+                        ff[t0 + i][r] = native_act_value(f.act, yg[r - c0], yu[r - c0],
+                                                         f.swiglu_limit, f.situ_beta, f.situ_beta_l);
+                    }
+                }
+            }
+        }
+        return;
+    }
     // ERNIE-5.5's SiTU (or any non-SwiGLU activation): the same rows, the activation folded in F32.  SwiGLU, the
     // default, never reaches this branch - the dispatch below is the one every previous model compiles to.
     if (f.act != NativeAct::SwiGLU) {
@@ -775,6 +881,49 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (is_exl3_type(f.d_type)) {
+        if (r1 <= r0 || nt <= 0) return;
+        namespace ec = strata::dsv41k::cpu;
+        const int n_in = (int) f.n_ff, n_out = (int) f.n_embd;
+        const Exl3ExpertLayout el = exl3_expert_layout(f.gu_type, f.up_type, f.d_type, f.n_embd, f.n_ff);
+        const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
+                              (const uint16_t*) (blob + el.svh[2]), n_in, n_out, el.K[2]};
+        const int ks1 = n_in / 16;
+        const int c_lo = (r0 / 128) * 128;
+        const int c_hi = ((r1 + 127) / 128) * 128;
+        const int span = c_hi - c_lo;
+        thread_local std::vector<float> xhd_buf, acc_d_buf;
+        for (int t0 = 0; t0 < nt; t0 += ec::kExl3CpuMaxN) {
+            const int nb = std::min(ec::kExl3CpuMaxN, nt - t0);
+            xhd_buf.resize((size_t) nb * (size_t) n_in);
+            acc_d_buf.resize((size_t) nb * (size_t) span);
+            const float* xhd_p[ec::kExl3CpuMaxN];
+            float* ad_p[ec::kExl3CpuMaxN];
+            float xsum_d[ec::kExl3CpuMaxN];
+            for (int i = 0; i < nb; ++i) {
+                float* d_dst = xhd_buf.data() + (size_t) i * (size_t) n_in;
+                xsum_d[i] = ec::exl3_cpu_prepare(dp, (const float*) hq[t0 + i], d_dst);
+                xhd_p[i] = d_dst;
+                ad_p[i] = acc_d_buf.data() + (size_t) i * (size_t) span - c_lo;
+            }
+            if (span == 128) {
+                float* ad1[ec::kExl3CpuMaxN];
+                for (int i = 0; i < nb; ++i) ad1[i] = acc_d_buf.data() + (size_t) i * 128;
+                ec::exl3_cpu_band_acc_n(dp, xhd_p, nb, c_lo, 0, ks1, ad1);
+            } else {
+                ec::exl3_cpu_rows_acc_cols_n(dp, xhd_p, nb, 0, ks1, c_lo, c_hi, ad_p);
+            }
+            alignas(64) float yd[128];
+            for (int c0 = c_lo; c0 < c_hi; c0 += 128) {
+                const int lo = std::max(r0, c0), hi = std::min(r1, c0 + 128);
+                for (int i = 0; i < nb; ++i) {
+                    ec::exl3_cpu_band_out(dp, acc_d_buf.data() + (size_t) i * (size_t) span + (c0 - c_lo), xsum_d[i], c0, yd);
+                    std::memcpy(out[t0 + i] + lo, yd + (lo - c0), (size_t) (hi - lo) * sizeof(float));
+                }
+            }
+        }
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;

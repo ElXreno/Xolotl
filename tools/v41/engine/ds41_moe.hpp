@@ -326,6 +326,50 @@ private:
     std::vector<uint32_t> gu_rb_, d_rb_;                   ///< per class: row bytes of gate/up and of down
 };
 
+class Ds41Exl3Blobs : public Ds41BlobSource {
+public:
+    explicit Ds41Exl3Blobs(std::string path);
+    ~Ds41Exl3Blobs() override;
+    Ds41Exl3Blobs(const Ds41Exl3Blobs&) = delete;
+    Ds41Exl3Blobs& operator=(const Ds41Exl3Blobs&) = delete;
+
+    const char* kind() const override { return "exl3 packed"; }
+    bool open(std::string& err) override;
+    size_t blob_bytes() const override { return max_; }
+    size_t blob_bytes(int64_t l) const override;
+    void read(int64_t layer, int64_t expert, uint8_t* dst) const override;
+    void read_part(int64_t layer, int64_t expert, int part, int nparts, uint8_t* dst) const override {
+        read_part_cap(layer, expert, part, nparts, dst, 0);
+    }
+    void read_part_cap(int64_t layer, int64_t expert, int part, int nparts, uint8_t* dst, size_t cap) const override;
+    bool has_range_reads() const override { return true; }
+    void read_range_cap(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts, uint8_t* dst,
+                        size_t cap) const override;
+    void read_staged(int64_t layer, int64_t expert, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const override;
+    size_t read_staged_scratch() const override { return scratch_; }
+    void advise(int64_t layer, int64_t expert) const override;
+    const Ds41MoeGeom& geom() const { return g_; }
+    size_t expert_bytes(int64_t l, int64_t e) const;
+
+private:
+    uint8_t* take_bounce() const;
+    void give_bounce(uint8_t* p) const;
+    bool read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const;
+
+    std::string path_;
+    int fd_ = -1;
+    int dfd_ = -1;
+    bool direct_ok_ = false;
+    bool part_direct_ = true;
+    size_t scratch_ = 0;
+    size_t max_ = 0;
+    Ds41MoeGeom g_;
+    std::vector<uint64_t> off_;
+    std::vector<uint32_t> bytes_;
+    mutable std::mutex bmu_;
+    mutable std::vector<uint8_t*> bfree_, ball_;
+};
+
 /// Experts ranked by calibration routing counts (tools/v41/engine/v41_rank.py writes int32 (layer, expert) pairs).
 std::vector<std::pair<int32_t, int32_t>> ds41_read_ranked(const std::string& path, std::string& err);
 

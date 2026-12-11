@@ -636,6 +636,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})   # loop_adapter.cu: batched LoRA / mixer GEMMs
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/exl3_grouped.cu)
+    target_compile_definitions(strata_kernels PRIVATE STRATA_EXL3_CUDA=1)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -1085,8 +1089,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # changes no existing target (the vendored kernels live in strata::dsv41k, so no symbol is shared with strata_kernels).
   option(STRATA_BUILD_DSV41 "Build the DeepSeek-V4.1 engine path (strata-dsv41)" OFF)
   if(STRATA_BUILD_DSV41 AND NOT STRATA_HIP_GFX906)
-    add_library(strata_dsv41_kernels STATIC src/dsv41/vendor/exl3.cu src/dsv41/vendor/sampler.cu src/dsv41/vendor/moe_win.cu
-                src/dsv41/vendor/exl3_cpu.cpp)
+    add_library(strata_dsv41_kernels STATIC src/dsv41/vendor/exl3.cu src/dsv41/vendor/sampler.cu src/dsv41/vendor/moe_win.cu)
+    if(NOT STRATA_NATIVE_EXPERTS)
+      target_sources(strata_dsv41_kernels PRIVATE src/dsv41/vendor/exl3_cpu.cpp)
+    endif()
     if(NOT STRATA_ENABLE_HIP)   # (the pre-sm_80 NVIDIA decode kernels exl3.cu dispatches to)
       target_sources(strata_dsv41_kernels PRIVATE src/dsv41/vendor/exl3_legacy.cu)
     endif()
@@ -2295,6 +2301,7 @@ if(STRATA_NATIVE_EXPERTS)
     target_compile_definitions(strata_kernels_cpu PRIVATE STRATA_ISA_FLOOR_NONE=1)
   endif()
   target_link_libraries(strata_kernels_cpu PUBLIC ggml-cpu ggml-base)
+  target_sources(strata_kernels_cpu PRIVATE src/dsv41/vendor/exl3_cpu.cpp)
   target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
   if(STRATA_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table) against ggml's, synthetic blocks: no model, no GPU
