@@ -6903,14 +6903,23 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         static const char* tier_order = std::getenv("STRATA_TIER_ORDER");
         static const bool load_order = tier_order && std::strcmp(tier_order, "load") == 0;
         if (load_order && budget < eligible) {
+            static const int64_t lwin = std::getenv("STRATA_LRU_WIN") ? std::atoll(std::getenv("STRATA_LRU_WIN")) : 4;
+            const bool have_rec = qs_recency && !im.vmiss.empty() && !im.lcalls.empty();
+            const int64_t lc_next = have_rec ? im.lcalls[(size_t) layer] + 1 : 0;
             int tok_load[kMaxEnt] = {};
             for (int j = 0; j < NE; ++j) ++tok_load[ent_u[j]];
             while (np < budget) {
                 int best_u = -1, best = -1;
                 for (int i = 0; i < nmiss; ++i) {
-                    const int u = miss[i];
+                    const int u = miss[nmiss - 1 - i];
                     if (cls[u] == PCIE || !gp.arena.ptr(layer, ue[u])) continue;
-                    if (tok_load[u] > best) { best = tok_load[u]; best_u = u; }
+                    bool rec = false;
+                    if (have_rec) {
+                        const int64_t m = im.vmiss[(size_t) (layer * im.g.n_experts + ue[u])];
+                        rec = m >= 0 && lc_next - m <= lwin;
+                    }
+                    const int sc = tok_load[u] * 2 + (rec ? 1 : 0);
+                    if (sc > best) { best = sc; best_u = u; }
                 }
                 if (best_u < 0) break;
                 cls[best_u] = PCIE;
@@ -7152,13 +7161,35 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
 #else
     const size_t n_pj = 0;
 #endif
+    const bool dn = gp.s_dn != nullptr;
+    const cudaStream_t cs = dn ? gp.s_dn : gp.s;
+    static const bool d3_file_overlap = std::getenv("STRATA_D3_FILE_OVERLAP") && std::getenv("STRATA_D3_FILE_OVERLAP")[0] == '1';
+    static const bool fg_part_dma = !(std::getenv("STRATA_D3_FILEG_PART_DMA") && std::getenv("STRATA_D3_FILEG_PART_DMA")[0] == '0');
+    const bool fg_stream = fg_part_dma && d3_file_overlap && dn && nfr > 0 && n_pj == 0 &&
+                           np <= gp.d3_bank && nfr <= gp.d3_bank && gp.n_stage >= 2 * gp.d3_bank;
+    uint8_t* fg_gdst[kMaxFg] = {};
+    int fg_dev_id = 0;
+    if (dn) {
+        ck(cudaEventRecord(gp.dn_ev[0], gp.s), "d3 dn barrier record");
+        ck(cudaStreamWaitEvent(gp.s_dn, gp.dn_ev[0], 0), "d3 dn barrier wait");
+    }
+    if (fg_stream) {
+        ck(cudaGetDevice(&fg_dev_id), "d3 fg get dev");
+        if (!gp.s_fg) {
+            ck(cudaStreamCreateWithFlags(&gp.s_fg, cudaStreamNonBlocking), "fg stream");
+            ck(cudaEventCreateWithFlags(&gp.ev_fg, cudaEventDisableTiming), "ev_fg");
+        }
+        ck(cudaStreamWaitEvent(gp.s_fg, gp.dn_ev[0], 0), "d3 fg barrier wait");
+        for (int i = 0; i < nfr; ++i)
+            fg_gdst[fread_b[i]] = (uint8_t*) gp.d_stage + (size_t) (gp.d3_bank + i) * (size_t) B;
+    }
     const double tfg = nfg > 0 ? now_ms() : 0;
     if (nfr > 0 || n_pj > 0) {
         if (!gp.rpool) gp.rpool = std::make_unique<ReadPool>();
         static const int d3_parts = std::getenv("STRATA_D3_PARTS") ? std::max(1, std::atoi(std::getenv("STRATA_D3_PARTS"))) : 32;
         const int parts = std::max(1, std::min(d3_parts, d3_parts / std::max(1, nfr)));
         const size_t n_host = (size_t) nfr * (size_t) parts;
-        gp.rpool->start(n_host + n_pj, [&, parts, n_host](size_t r) {
+        gp.rpool->start(n_host + n_pj, [&, parts, n_host, fg_dev_id](size_t r) {
 #ifdef STRATA_XOLP2P
             if (r >= n_host) {
                 const P2PJob& j = p2p_jobs[r - n_host];
@@ -7170,7 +7201,23 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             }
 #endif
             const int b = fread_b[r / (size_t) parts];
-            im.blobs->read_part_cap(layer, ue[fg_u[b]], (int) (r % (size_t) parts), parts, (uint8_t*) fg_src[b], fg_cap[b]);
+            const int p = (int) (r % (size_t) parts);
+            const int32_t e = ue[fg_u[b]];
+            im.blobs->read_part_cap(layer, e, p, parts, (uint8_t*) fg_src[b], fg_cap[b]);
+            if (fg_gdst[b]) {
+                thread_local int tl_dev = -1;
+                if (tl_dev != fg_dev_id) {
+                    ck(cudaSetDevice(fg_dev_id), "d3 fg set dev");
+                    tl_dev = fg_dev_id;
+                }
+                const size_t tot = (size_t) BLX(e);
+                const size_t lo = (tot * (size_t) p / (size_t) parts) & ~(size_t) 4095u;
+                const size_t hi = p + 1 < parts ? (tot * (size_t) (p + 1) / (size_t) parts) & ~(size_t) 4095u : tot;
+                if (hi > lo) {
+                    ck(cudaMemcpyAsync(fg_gdst[b] + lo, fg_src[b] + lo, hi - lo, cudaMemcpyHostToDevice, gp.s_fg), "d3 fg part dma");
+                    (void) cudaStreamQuery(gp.s_fg);
+                }
+            }
         });
     }
     if (im.fdef.on) {   // the deferred reads: their own pool, captured by value (they outlive this call)
@@ -7189,15 +7236,6 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         });
     }
     xmark(0);
-    // STRATA_D3_DMA_STREAM: the cross-call barrier.  Older work still queued on `s` (a gpu_run decode that skipped its
-    // layer sync, its FILEG staging, ...) may read d_stage or the victim / arena slots this call's copies write: the
-    // copy stream waits for all of it ONCE here, so this call's copies overlap only this call's own work below.
-    const bool dn = gp.s_dn != nullptr;
-    const cudaStream_t cs = dn ? gp.s_dn : gp.s;   // the PCIe site's copies
-    if (dn) {
-        ck(cudaEventRecord(gp.dn_ev[0], gp.s), "d3 dn barrier record");
-        ck(cudaStreamWaitEvent(gp.s_dn, gp.dn_ev[0], 0), "d3 dn barrier wait");
-    }
     // ---- activations: q8_1 rows for the card (one per token); the pool's per-class quant runs with its jobs ----
     std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
     ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
@@ -7382,54 +7420,53 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                     const int64_t BL = BLX(e);
                     const uint8_t* src = gp.arena.ptr(layer, e);
                     int p2p_b = -1;
-                    if (cls[u] == FILEG) {   // its staging (or arena_adapt victim) slot = its index in fg_u
+                    uint8_t* fg_pre = nullptr;
+                    if (cls[u] == FILEG) {
                         int b = 0;
                         while (fg_u[b] != u) ++b;
                         src = fg_src[b];
-                        if (fg_dev[b]) p2p_b = b;   // STRATA_P2P: its slices are in the VRAM ring, p2p_put assembles them
+                        fg_pre = fg_gdst[b];
+                        if (fg_dev[b]) p2p_b = b;
                     }
-                    // LRU admission (arena-held PCIe misses, as gpu_run).  STRATA_FILEG_ADMIT=1 (opt-in): a
-                    // FILE-tier miss that RECURS (admit_ok: it also missed within the last kLruWin calls) is
-                    // admitted the same way - its pinned staging copy is DMA'd into the victim's VRAM slot
-                    // instead of a d_stage slot, so the next pass is an ordinary HIT and the NVMe read is not
-                    // repeated.  Until now FILEG was excluded, so a hot file-tier expert was re-read every pass.
-                    // Only when the victim keeps an arena copy (the demote path would need an arena slot for
-                    // `e`, and a file-tier expert has none - the existing guard rejects that case).  This
-                    // changes routing indirectly: residency feeds the route bias, so gate it on short34.
                     static const bool fileg_admit = std::getenv("STRATA_FILEG_ADMIT") &&
                                                     std::getenv("STRATA_FILEG_ADMIT")[0] != '0';
                     int32_t v = (lru && (cls[u] == PCIE || (fileg_admit && cls[u] == FILEG)) && admit_ok(e))
                                     ? lru_victim(e)
                                     : -1;
-                    if (v >= 0 && arena_slot(v) < 0 && arena_slot(e) < 0) v = -1;   // nowhere to demote to
+                    if (v >= 0 && arena_slot(v) < 0 && arena_slot(e) < 0) v = -1;
                     const bool demote = v >= 0 && arena_slot(v) < 0;
-                    if (v < 0 || demote) {   // through a d_stage slot (the kernel reads it there)
-                        if (si == bank_w) {   // the slots are all in this wave: launch it, then reuse them
-                            pcie_launch(c, ptr, start, dst, tok);
-                            ptr.clear(); start.clear(); dst.clear(); tok.clear();
-                            si = 0;
-                            if (dn) {   // the other bank; its last readers (an earlier wave) must be done first
-                                bank ^= 1;
-                                if (bank_read[bank]) ck(cudaStreamWaitEvent(gp.s_dn, gp.dn_ev[2 + bank], 0), "d3 dn bank wait");
+                    if (v < 0 || demote) {
+                        if (fg_pre) {
+                            dptr[u] = (unsigned long long) fg_pre;
+                        } else {
+                            if (si == bank_w) {
+                                pcie_launch(c, ptr, start, dst, tok);
+                                ptr.clear(); start.clear(); dst.clear(); tok.clear();
+                                si = 0;
+                                if (dn) {
+                                    bank ^= 1;
+                                    if (bank_read[bank]) ck(cudaStreamWaitEvent(gp.s_dn, gp.dn_ev[2 + bank], 0), "d3 dn bank wait");
+                                }
                             }
+                            uint8_t* to = (uint8_t*) gp.d_stage + (size_t) (bank * bank_w + si) * (size_t) B;
+                            if (p2p_b >= 0) p2p_put(p2p_b, to, BL);
+                            else ck(cudaMemcpyAsync(to, src, (size_t) BL, cudaMemcpyHostToDevice, cs), "pcie dma");
+                            dptr[u] = (unsigned long long) to;
+                            ++si;
                         }
-                        uint8_t* to = (uint8_t*) gp.d_stage + (size_t) (bank * bank_w + si) * (size_t) B;
-                        if (p2p_b >= 0) p2p_put(p2p_b, to, BL);
-                        else ck(cudaMemcpyAsync(to, src, (size_t) BL, cudaMemcpyHostToDevice, cs), "pcie dma");
-                        dptr[u] = (unsigned long long) to;
-                        ++si;
                     }
                     if (v >= 0) {
                         uint8_t* vs = gp.cache->device_slot(gp.cache->slot_of(layer, v));
-                        im.vlast[(size_t) (layer * NXL + v)] = im.tick;   // not again in this pass
+                        im.vlast[(size_t) (layer * NXL + v)] = im.tick;
                         int32_t dem = -1;
-                        if (demote) {   // stage holds e; victim -> e's arena slot (D2H after e's H2D read it), stage -> victim slot
+                        if (demote) {
                             dem = arena_slot(e);
                             ck(cudaMemcpyAsync((uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) dem], vs, (size_t) BLX(v),
                                                cudaMemcpyDeviceToHost, cs), "lru demote");
                             ck(cudaMemcpyAsync(vs, (const void*) dptr[u], (size_t) BL, cudaMemcpyDeviceToDevice, cs), "lru stage copy");
-                        } else {        // the DMA lands in the victim slot: the kernel reads it there, and it stays
+                        } else {
                             if (p2p_b >= 0) p2p_put(p2p_b, vs, BL);
+                            else if (fg_pre) ck(cudaMemcpyAsync(vs, fg_pre, (size_t) BL, cudaMemcpyDeviceToDevice, cs), "lru fg d2d");
                             else ck(cudaMemcpyAsync(vs, src, (size_t) BL, cudaMemcpyHostToDevice, cs), "pcie dma");
                             dptr[u] = (unsigned long long) vs;
                         }
@@ -7469,7 +7506,6 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             lru_old[n_lru] = v; lru_dem[n_lru] = dem; lru_new[n_lru++] = e;
         }
     }
-    static const bool d3_file_overlap = std::getenv("STRATA_D3_FILE_OVERLAP") && std::getenv("STRATA_D3_FILE_OVERLAP")[0] == '1';
     auto finish_file_reads = [&]() {
         if (nfg > 0) {
             const bool waited = nfr > 0 || n_pj > 0;
@@ -7611,6 +7647,11 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         launch_site(PCIE, false);
         run_cpu_pool();
         finish_file_reads();
+        if (fg_stream) {
+            ck(cudaEventRecord(gp.ev_fg, gp.s_fg), "d3 fg done");
+            ck(cudaStreamWaitEvent(gp.s, gp.ev_fg, 0), "d3 fg wait");
+            if (dn) ck(cudaStreamWaitEvent(gp.s_dn, gp.ev_fg, 0), "d3 fg dn wait");
+        }
         if (nfg > 0) launch_site(FILEG, false);
         if (dn) {
             ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
