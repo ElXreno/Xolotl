@@ -97,7 +97,7 @@ using namespace strata::v41;
 namespace {
 
 struct Args {
-    std::string model, exl3_experts, ids_csv, ids_file, rank, dump_logits, dump_last;
+    std::string model, exl3_experts, exl3_dspark, ids_csv, ids_file, rank, dump_logits, dump_last;
     std::string pool_cores, host_core;
     std::vector<int> pool_cpu_ids;
     bool help = false;
@@ -298,6 +298,7 @@ bool parse(int argc, char ** argv, Args & a) {
         if (k == "--help" || k == "-h") a.help = true;
         else if (k == "-m" || k == "--model") a.model = next();
         else if (k == "--exl3-experts") a.exl3_experts = next();
+        else if (k == "--exl3-dspark") a.exl3_dspark = next();
         else if (k == "--ids") a.ids_csv = next();
         else if (k == "--ids-file") a.ids_file = next();
         else if (k == "-n" || k == "--n-predict") a.n_predict = std::atoi(next().c_str());
@@ -614,6 +615,26 @@ int main(int argc, char ** argv) {
     }
     if (!a.build_mirror.empty()) {   // the second-drive blob mirror (STRATA_BLOB_MIRROR): coldest experts first
         std::string err;
+        if (!a.exl3_experts.empty()) {
+            if (a.mirror_gib < 0) {
+                ds41_sys::setenv("STRATA_BLOB_MIRROR", a.build_mirror.c_str(), 1);
+                ds41_sys::setenv("STRATA_BLOB_MIRROR_CHECK", "0", 1);
+                Ds41Exl3Blobs chk(a.exl3_experts);
+                if (!chk.open(err)) { std::fprintf(stderr, "ds41_generate: experts: %s\n", err.c_str()); return 1; }
+                return chk.mirrored() > 0 ? 0 : 1;
+            }
+            Ds41Exl3Blobs src(a.exl3_experts);
+            if (!src.open(err)) { std::fprintf(stderr, "ds41_generate: experts: %s\n", err.c_str()); return 1; }
+            if (a.rank.empty()) { std::fprintf(stderr, "ds41_generate: --build-mirror needs --rank\n"); return 2; }
+            std::vector<std::pair<int32_t, int32_t>> order = ds41_read_ranked(a.rank, err);
+            if (order.empty()) { std::fprintf(stderr, "ds41_generate: --rank: %s\n", err.c_str()); return 1; }
+            std::reverse(order.begin(), order.end());
+            if (!src.build_mirror(a.build_mirror, order, (uint64_t) (a.mirror_gib * 1073741824.0), err)) {
+                std::fprintf(stderr, "ds41_generate: build-mirror: %s\n", err.c_str());
+                return 1;
+            }
+            return 0;
+        }
         if (a.mirror_gib < 0) {   // --check-mirror F: open it with every blob compared against the model file
             ds41_sys::setenv("STRATA_BLOB_MIRROR", a.build_mirror.c_str(), 1);
             ds41_sys::setenv("STRATA_BLOB_MIRROR_CHECK", "0", 1);
@@ -1819,6 +1840,7 @@ int main(int argc, char ** argv) {
             sc.backend = dense.backend();
             if (pipe.head_offload()) sc.cuda_device = pipe.head->cuda_device;
             sc.sidecar = dsp_path;
+            sc.exl3_pack = a.exl3_dspark;
             sc.main_gguf = a.model;
             sc.max_append = 16;
             const int sd = std::getenv("STRATA_DSPARK_DEPTH") ? std::atoi(std::getenv("STRATA_DSPARK_DEPTH")) : 4;

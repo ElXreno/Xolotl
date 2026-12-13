@@ -2,6 +2,7 @@
 // (DSparkBlock / DSparkAttention / forward_embed / forward_head ~1021-1160, Block ~907-995, MoE / Gate ~792-905).
 #include "ds41_embd.hpp"
 #include "ds41_dspark.hpp"
+#include "ds41_dspark_exl3.hpp"
 #include "ds41_dspark_gguf.hpp"
 
 #include "ds41_geometry.hpp"
@@ -40,6 +41,7 @@ struct Ds41DSpark::Impl {
     Ds41DSparkConfig cfg;
     std::string err;
     std::unique_ptr<GgufModel> side, main;
+    std::unique_ptr<Ds41DSparkExl3> exl3;
     Ds41Geometry g;
     ggml_backend_t be = nullptr;
     int64_t D = 0, HC = 0, DH = 0, NH = 0, OG = 0, OL = 0, OGD = 0, NE = 0, NU = 0, NFF = 0, V = 0, BS = 0, OUT_BS = 0, KM = 0, K_FIX = 0;
@@ -196,6 +198,23 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         ggml_quantize_init(dt);
     }
     auto is_exp = [](const std::string & n) { return n.find(".ffn.experts.") != std::string::npos; };
+    auto is_gate_wb = [](const std::string & n) {
+        auto ends = [&](const char * x) { const size_t l = std::strlen(x); return n.size() > l && n.compare(n.size() - l, l, x) == 0; };
+        return ends(".ffn.gate.weight") || ends(".ffn.gate.bias");
+    };
+    const std::string exl3_path = !cfg.exl3_pack.empty() ? cfg.exl3_pack
+        : (std::getenv("STRATA_EXL3_DSPARK") ? std::string(std::getenv("STRATA_EXL3_DSPARK")) : std::string());
+    if (!exl3_path.empty()) {
+        if (!is_gpu) { e = "STRATA_EXL3_DSPARK requires a CUDA backend"; return false; }
+        exl3 = std::make_unique<Ds41DSparkExl3>();
+        if (!exl3->load(exl3_path, cfg.cuda_device, (int) BS, (int) NU, (float) g.swiglu_limit, e)) return false;
+        std::vector<Source> filtered;
+        filtered.reserve(src.size());
+        for (auto & s : src) {
+            if (!is_exp(s.name) && !is_gate_wb(s.name)) filtered.push_back(std::move(s));
+        }
+        src = std::move(filtered);
+    }
     // keep: per block, the K most-used experts (ascending index order)
     auto blk_of = [](const std::string & n) { return n.rfind("mtp.", 0) == 0 ? std::atoi(n.c_str() + 4) : -1; };
     auto sliced = [&](const std::string & n) -> int {   // 0 = no, 1 = experts (ne[2]), 2 = gate weight (ne[1]), 3 = gate bias (ne[0])
@@ -206,7 +225,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         if (ends(".ffn.gate.bias")) return 3;
         return 0;
     };
-    if (const char * kp = std::getenv("STRATA_DSPARK_KEEP")) {
+    if (const char * kp = std::getenv("STRATA_DSPARK_KEEP"); kp && !exl3) {
         std::string a(kp);
         const size_t c = a.rfind(':');
         if (c == std::string::npos) { e = "STRATA_DSPARK_KEEP=<counts file>:<K>"; return false; }
@@ -231,7 +250,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         std::fclose(f);
         if (keep.size() != 3) { e = "STRATA_DSPARK_KEEP: expected 3 lines of counts"; return false; }
     }
-    ggml_init_params ip = { (src.size() + 8) * ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params ip = { (src.size() + 16) * ggml_tensor_overhead(), nullptr, true };
     wctx = ggml_init(ip);
     for (auto & s : src) {
         int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
@@ -248,6 +267,18 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         ggml_set_name(t, s.name.c_str());
         w[s.name] = t;
     }
+    if (exl3) {
+        for (int b = 0; b < 3; ++b) {
+            const std::string wn = "mtp." + std::to_string(b) + ".ffn.gate.weight";
+            const std::string bn = "mtp." + std::to_string(b) + ".ffn.gate.bias";
+            ggml_tensor * tw = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, D, exl3->n_experts());
+            ggml_set_name(tw, wn.c_str());
+            w[wn] = tw;
+            ggml_tensor * tb = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, exl3->n_experts());
+            ggml_set_name(tb, bn.c_str());
+            w[bn] = tb;
+        }
+    }
     wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, ggml_backend_get_default_buffer_type(be));
     if (!wbuf) { e = "cannot allocate the DSpark weights on the backend"; return false; }
     // STRATA_DSPARK_STASH=1 (llm-server): STRATA_SERVE_DSPARK_EVICT frees the drafter for every long prompt and the
@@ -261,7 +292,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
     const size_t wsize = ggml_backend_buffer_get_size(wbuf);
     std::string skey;
     if (use_stash) {
-        skey = side->shard(0).path() + "|" + main->shard(0).path() + "|" + std::to_string(wsize);
+        skey = side->shard(0).path() + "|" + main->shard(0).path() + "|" + exl3_path + "|" + std::to_string(wsize);
         for (const char * k : { "STRATA_DSPARK_KEEP", "STRATA_DSPARK_EXP_TYPE", "STRATA_DSPARK_DENSE_TYPE", "STRATA_DSPARK_OWN_HEAD" })
             skey += std::string("|") + (std::getenv(k) ? std::getenv(k) : "");
     }
@@ -517,6 +548,16 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         wbytes += ggml_nbytes(t);
     }
     pipe.sync();
+    if (exl3) {
+        for (int b = 0; b < 3; ++b) {
+            ggml_tensor * tw = BW(b, "ffn.gate.weight");
+            ggml_tensor * tb = BW(b, "ffn.gate.bias");
+            ggml_backend_tensor_set(tw, exl3->gate_weight_f16(b), 0, ggml_nbytes(tw));
+            ggml_backend_tensor_set(tb, exl3->gate_bias_f32(b), 0, ggml_nbytes(tb));
+            wbytes += ggml_nbytes(tw) + ggml_nbytes(tb);
+        }
+        wbytes += exl3->device_bytes();
+    }
     if (use_stash && !restored) {
         // the first load: keep its bytes for the next re-creation.  On a thread: the 2.9 GB copy into fresh host pages
         // took 3.7 s on the first prompt's critical path.  A re-creation only follows this drafter's destruction, which
@@ -574,7 +615,11 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     im.is_gpu = ggml_backend_dev_type(ggml_backend_get_device(im.be)) == GGML_BACKEND_DEVICE_TYPE_GPU;
     if (!im.load(err)) return false;
     im.NE = 0;
-    for (int b = 0; b < 3; ++b) im.NE = std::max(im.NE, im.BW(b, "ffn.experts.w1.weight")->ne[2]);
+    if (im.exl3) {
+        im.NE = im.exl3->n_experts();
+    } else {
+        for (int b = 0; b < 3; ++b) im.NE = std::max(im.NE, im.BW(b, "ffn.experts.w1.weight")->ne[2]);
+    }
     if (im.BW(0, "main_proj.weight")->ne[0] != 3 * im.D) { err = "mtp.0.main_proj is not [3*n_embd, n_embd]"; return false; }
     ggml_init_params sp = { 64 * ggml_tensor_overhead(), nullptr, true };
     im.sctx = ggml_init(sp);
@@ -788,14 +833,19 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
             wts = ggml_scale(c, wts, (float) Gm.weights_scale);
         }
         if (std::getenv("STRATA_DSPARK_COUNT")) { ggml_set_output(ids); gr.rids.push_back(ids); ggml_build_forward_expand(gf, ids); }
-        ggml_tensor * x3 = ggml_reshape_3d(c, fn, D, 1, BS);
-        ggml_tensor * ge = ggml_mul_mat_id(c, BW(b, "ffn.experts.w1.weight"), x3, ids);
-        ggml_tensor * ue = ggml_mul_mat_id(c, BW(b, "ffn.experts.w3.weight"), x3, ids);
-        ggml_tensor * sw = lim > 0 ? ggml_swiglu_clamp(c, ge, ue, lim) : ggml_swiglu_split(c, ge, ue);
-        ggml_tensor * act = ggml_mul(c, sw, ggml_reshape_3d(c, wts, 1, NU, BS));
-        ggml_tensor * de = ggml_mul_mat_id(c, BW(b, "ffn.experts.w2.weight"), act, ids);
-        ggml_tensor * routed = ggml_view_2d(c, de, D, BS, de->nb[2], 0);
-        for (int64_t u = 1; u < NU; ++u) routed = ggml_add(c, routed, ggml_view_2d(c, de, D, BS, de->nb[2], (size_t) u * de->nb[1]));
+        ggml_tensor * routed = nullptr;
+        if (exl3) {
+            routed = exl3->build_moe(c, b, fn, ids, wts);
+        } else {
+            ggml_tensor * x3 = ggml_reshape_3d(c, fn, D, 1, BS);
+            ggml_tensor * ge = ggml_mul_mat_id(c, BW(b, "ffn.experts.w1.weight"), x3, ids);
+            ggml_tensor * ue = ggml_mul_mat_id(c, BW(b, "ffn.experts.w3.weight"), x3, ids);
+            ggml_tensor * sw = lim > 0 ? ggml_swiglu_clamp(c, ge, ue, lim) : ggml_swiglu_split(c, ge, ue);
+            ggml_tensor * act = ggml_mul(c, sw, ggml_reshape_3d(c, wts, 1, NU, BS));
+            ggml_tensor * de = ggml_mul_mat_id(c, BW(b, "ffn.experts.w2.weight"), act, ids);
+            routed = ggml_view_2d(c, de, D, BS, de->nb[2], 0);
+            for (int64_t u = 1; u < NU; ++u) routed = ggml_add(c, routed, ggml_view_2d(c, de, D, BS, de->nb[2], (size_t) u * de->nb[1]));
+        }
         if (!se) {
             ggml_tensor * gt = ggml_mul_mat(c, BW(b, "ffn.shared_experts.w1.weight"), fn);
             ggml_tensor * up = ggml_mul_mat(c, BW(b, "ffn.shared_experts.w3.weight"), fn);

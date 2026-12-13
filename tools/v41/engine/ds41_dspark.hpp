@@ -25,6 +25,7 @@
 struct Ds41DSparkConfig {
     ggml_backend_t backend = nullptr;   ///< the backend to run on (the engine's); required
     std::string sidecar;                ///< V41-MTP-Vision.gguf (mtp.0-2.*)
+    std::string exl3_pack;
     std::string main_gguf;              ///< the trunk GGUF (geometry, output.weight, token_embd)
     int n_used = 3;                     ///< DSpark experts per token (config dspark_n_activated_experts)
     int noise_id = 128799;              ///< config dspark_noise_token_id

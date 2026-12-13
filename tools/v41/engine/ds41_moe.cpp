@@ -3854,7 +3854,8 @@ bool Ds41MoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& ra
     // STRATA_ARENA_ALIGN=1: every slot starts on a 4 KiB boundary and spans whole 4 KiB pages, so an O_DIRECT read of an
     // aligned blob source (the mirror) can land in it with no bounce copy (Ds41BlobSource::read_part_cap).  Default:
     // packed at the blobs' own sizes.
-    static const bool align_slots = std::getenv("STRATA_ARENA_ALIGN") && std::getenv("STRATA_ARENA_ALIGN")[0] == '1';
+    const char* aa_env = std::getenv("STRATA_ARENA_ALIGN");
+    const bool align_slots = aa_env && *aa_env ? aa_env[0] == '1' : geom_has_exl3(im_->g);
     std::vector<std::pair<int32_t, int32_t>> first;
     first.reserve(order.size());
     for (const auto& le : order) {
@@ -5793,22 +5794,23 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     const uint8_t* fsrc[kMaxParts] = {};   // where each file-tier miss's bytes are: a spec_read slot or h_fstage
     int fread_b[kMaxParts], nfr = 0;       // the ones read now
     if (nfg > 0) {
-        if (!gp.h_fstage) ck(cudaMallocHost((void**) &gp.h_fstage, (size_t) kMaxFg * (size_t) B), "h_fstage");
+        const size_t Bf = ((size_t) B + 4095u) & ~(size_t) 4095u;
+        if (!gp.h_fstage) ck(cudaMallocHost((void**) &gp.h_fstage, (size_t) kMaxFg * Bf), "h_fstage");
         tfg = now_ms();
         for (int b = 0; b < nfg; ++b) {
             fsrc[b] = gp.spec ? gp.spec->take(layer, ids6[fg_k[b]], im.run_seq) : nullptr;
             if (fsrc[b]) ++im.st.spec_hits;
-            else { fsrc[b] = gp.h_fstage + (size_t) b * (size_t) B; fread_b[nfr++] = b; }
+            else { fsrc[b] = gp.h_fstage + (size_t) b * Bf; fread_b[nfr++] = b; }
         }
         const int parts = nfr > 0 ? std::max(1, std::min(dec_parts(), dec_parts() / nfr)) : 1;
         const size_t tasks = (size_t) nfr * (size_t) parts;
         const int nth = (int) std::min<size_t>((size_t) dec_readers(), tasks);
         for (int q = 0; q < nth; ++q)
-            frd.emplace_back([&, parts, tasks]() {
+            frd.emplace_back([&, parts, tasks, Bf]() {
                 for (size_t r; (r = fnx.fetch_add(1)) < tasks;) {
                     const int b = fread_b[r / (size_t) parts];
-                    im.blobs->read_part(layer, ids6[fg_k[b]], (int) (r % (size_t) parts), parts,
-                                        gp.h_fstage + (size_t) b * (size_t) B);
+                    im.blobs->read_part_cap(layer, ids6[fg_k[b]], (int) (r % (size_t) parts), parts,
+                                            gp.h_fstage + (size_t) b * Bf, Bf);
                 }
             });
     }
@@ -6950,7 +6952,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // h_fstage.  No copy of this call writes a victim slot: the vram_lru demotions D2H into the slot of an expert
     // routed NOW (never a victim), and FILEG experts are not LRU-admitted.
     const bool adapt = im.cfg.arena_adapt && gp.arena.base;
+    const size_t Bf = ((size_t) B + 4095u) & ~(size_t) 4095u;
     const uint8_t* fg_src[kMaxFg];
+    size_t fg_cap[kMaxFg] = {};
     int32_t fg_vic[kMaxFg];
     if (im.cfg.arena_adapt) {
         const int64_t NXA = im.g.n_experts;
@@ -6958,7 +6962,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         ++im.tick;
         for (int u = 0; u < nu; ++u) im.last_use[(size_t) (layer * NXA + ue[u])] = im.tick;
     }
-    if (nfg > 0 && !gp.h_fstage) ck(cudaMallocHost((void**) &gp.h_fstage, (size_t) kMaxFg * (size_t) B), "h_fstage");
+    if (nfg > 0 && !gp.h_fstage) ck(cudaMallocHost((void**) &gp.h_fstage, (size_t) kMaxFg * Bf), "h_fstage");
     bool any_vic = false;
     // a blob a spec_read (STRATA_D3_SPEC) already brought in sits in the stash: the DMA sources it there, and under
     // arena_adapt it is copied into its victim slot after the DMAs are queued (fg_copy); the rest are read now
@@ -7011,9 +7015,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
 #endif
     for (int b = 0; b < nfg; ++b) {
         fg_vic[b] = (adapt && !fg_arena[b]) ? arena_victim(im, layer, (uint64_t) BLX(ue[fg_u[b]]), fg_vic, b) : -1;
-        uint8_t* vslot = fg_vic[b] >= 0
-            ? (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])]]
-            : nullptr;
+        const size_t vsi = fg_vic[b] >= 0 ? (size_t) gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])] : 0;
+        uint8_t* vslot = fg_vic[b] >= 0 ? (uint8_t*) gp.arena.base + (size_t) gp.arena.off[vsi] : nullptr;
+        const size_t vcap = fg_vic[b] >= 0 ? (size_t) (gp.arena.off[vsi + 1] - gp.arena.off[vsi]) : 0;
 #ifdef STRATA_XOLP2P
         if (!fg_arena[b] && gp.pspec && gp.pspec->has(layer, ue[fg_u[b]], im.run_seq)) {   // taken after the demand reads start
             fg_pend[npend++] = b;
@@ -7041,7 +7045,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             fg_copy[b] = vslot;
             ++nspec_pend;
         } else {
-            fg_src[b] = vslot ? vslot : gp.h_fstage + (size_t) b * (size_t) B;
+            fg_src[b] = vslot ? vslot : gp.h_fstage + (size_t) b * Bf;
+            fg_cap[b] = vslot ? vcap : Bf;
             fread_b[nfr++] = b;
         }
         any_vic = any_vic || fg_vic[b] >= 0;
@@ -7165,7 +7170,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             }
 #endif
             const int b = fread_b[r / (size_t) parts];
-            im.blobs->read_part(layer, ue[fg_u[b]], (int) (r % (size_t) parts), parts, (uint8_t*) fg_src[b]);
+            im.blobs->read_part_cap(layer, ue[fg_u[b]], (int) (r % (size_t) parts), parts, (uint8_t*) fg_src[b], fg_cap[b]);
         });
     }
     if (im.fdef.on) {   // the deferred reads: their own pool, captured by value (they outlive this call)
@@ -7478,7 +7483,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             for (int i = 0; i < npend; ++i) {
                 const int b = fg_pend[i];
                 if (p2p_take_spec(b, fg_vs[b])) { ++im.st.spec_hits; continue; }
-                uint8_t* dst = fg_vs[b] ? fg_vs[b] : gp.h_fstage + (size_t) b * (size_t) B;
+                uint8_t* dst = fg_vs[b] ? fg_vs[b] : gp.h_fstage + (size_t) b * Bf;
                 im.blobs->read(layer, ue[fg_u[b]], dst);
                 fg_src[b] = dst;
             }
@@ -7493,7 +7498,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             for (int i = 0; i < n_p2p; ++i) {
                 if (!p2p_failed[i].load()) continue;
                 P2PAsm& a = p2p_asm[i];
-                uint8_t* dst = a.vslot ? a.vslot : gp.h_fstage + (size_t) a.b * (size_t) B;
+                uint8_t* dst = a.vslot ? a.vslot : gp.h_fstage + (size_t) a.b * Bf;
                 im.blobs->read(layer, ue[fg_u[a.b]], dst);
                 fg_src[a.b] = dst; fg_dev[a.b] = false; p2p_of[a.b] = -1; a.nr = 0; a.vslot = nullptr;
                 ++p2p_fallback;
@@ -11603,6 +11608,7 @@ bool Ds41FileBlobs::build_mirror(const std::string& out, const std::vector<std::
     if (x3_experts_ > 0) { err = "STRATA_EXL3 is set: unset it to build a mirror (it would copy trellis blobs as GGUF rows)"; return false; }
     uint64_t src = 0;
     if (!model_bytes(sfd_, src)) { err = "fstat"; return false; }
+    constexpr uint64_t kMirrAlign = 131072ull;
     std::vector<MirrorEnt> ent;
     std::vector<uint8_t> seen((size_t) (g_.n_layers * g_.n_experts), 0);
     uint64_t bytes = 0;
@@ -11611,16 +11617,16 @@ bool Ds41FileBlobs::build_mirror(const std::string& out, const std::vector<std::
         uint8_t& sn = seen[(size_t) (le.first * g_.n_experts + le.second)];
         if (sn) continue;
         sn = 1;
-        const uint64_t b = (expert_bytes(le.first, le.second) + 4095) & ~(uint64_t) 4095;
+        const uint64_t b = (expert_bytes(le.first, le.second) + kMirrAlign - 1) & ~(kMirrAlign - 1);
         if (bytes + b > budget) break;
         ent.push_back({le.first, le.second, 0});
         bytes += b;
     }
-    const uint64_t data = (sizeof(MirrorHead) + ent.size() * sizeof(MirrorEnt) + 4095) & ~(uint64_t) 4095;
+    const uint64_t data = (sizeof(MirrorHead) + ent.size() * sizeof(MirrorEnt) + kMirrAlign - 1) & ~(kMirrAlign - 1);
     uint64_t at = data;
     for (MirrorEnt& x : ent) {
         x.off = at;
-        at += (expert_bytes(x.l, x.e) + 4095) & ~(uint64_t) 4095;
+        at += (expert_bytes(x.l, x.e) + kMirrAlign - 1) & ~(kMirrAlign - 1);
     }
     const int fd = ds41_sys::open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
     if (fd < 0) { err = "cannot create " + out + " (O_DIRECT)"; return false; }
@@ -11650,7 +11656,7 @@ bool Ds41FileBlobs::build_mirror(const std::string& out, const std::vector<std::
     }
     // batches of kB blobs: 16 threads read the next batch (read_part, O_DIRECT) while this thread writes the last
     constexpr size_t kB = 48;
-    const size_t stride = (max_ + 4095) & ~(size_t) 4095;
+    const size_t stride = (max_ + (size_t) kMirrAlign - 1u) & ~((size_t) kMirrAlign - 1u);
     uint8_t* buf[2] = {(uint8_t*) ds41_sys::aligned_alloc(4096, kB * stride), (uint8_t*) ds41_sys::aligned_alloc(4096, kB * stride)};
     auto fill = [&](size_t b0, uint8_t* dst) {
         const size_t n = std::min(kB, ent.size() - b0);
@@ -12263,6 +12269,7 @@ Ds41Exl3Blobs::Ds41Exl3Blobs(std::string path) : path_(std::move(path)) {}
 
 Ds41Exl3Blobs::~Ds41Exl3Blobs() {
     for (uint8_t* p : ball_) ds41_sys::aligned_free(p);
+    if (mfd_ >= 0) ds41_sys::close(mfd_);
     if (dfd_ >= 0) ds41_sys::close(dfd_);
     if (fd_ >= 0) ds41_sys::close(fd_);
 }
@@ -12381,6 +12388,7 @@ bool Ds41Exl3Blobs::open(std::string& err) {
     g_.d_type = g_.cls_d[0];
     ds41_sys::posix_fadvise(f, 0, 0, POSIX_FADV_RANDOM);
     fd_ = f;
+    src_bytes_ = (uint64_t) st.st_size;
     const char* dv = std::getenv("STRATA_BLOB_DIRECT");
     direct_ok_ = !(dv && dv[0] == '0');
     dfd_ = direct_ok_ ? ds41_sys::open(path_.c_str(), O_RDONLY | O_DIRECT) : -1;
@@ -12388,6 +12396,173 @@ bool Ds41Exl3Blobs::open(std::string& err) {
     const char* pdv = std::getenv("STRATA_DECODE_DIRECT");
     part_direct_ = !(pdv && pdv[0] == '0');
     scratch_ = ((max_ + 4095u) & ~(size_t) 4095u) + 8192u;
+    const char* mp = std::getenv("STRATA_BLOB_MIRROR");
+    if (mp && mp[0] && part_direct_ && direct_ok_) {
+        std::string merr;
+        if (!open_mirror(mp, merr)) std::fprintf(stderr, "blob mirror: NOT used (%s)\n", merr.c_str());
+    }
+    return true;
+}
+
+bool Ds41Exl3Blobs::open_mirror(const char* path, std::string& err) {
+    const int fd = ds41_sys::open(path, O_RDONLY | O_DIRECT);
+    if (fd < 0) { err = std::string("cannot open ") + path + " O_DIRECT"; return false; }
+    auto fail = [&](const std::string& m) { ds41_sys::close(fd); err = m; return false; };
+    ds41_sys::Stat st{};
+    if (ds41_sys::fstat(fd, &st) != 0) return fail("fstat");
+    uint8_t* h = (uint8_t*) ds41_sys::aligned_alloc(4096, 4096);
+    std::unique_ptr<uint8_t, void (*)(void*)> hg(h, ds41_sys::aligned_free);
+    if (ds41_sys::pread(fd, h, 4096, 0) != 4096) return fail("short header");
+    MirrorHead H;
+    std::memcpy(&H, h, sizeof H);
+    if (std::memcmp(H.magic, "S41MIRR1", 8) != 0) return fail("bad magic");
+    if (H.src_size != src_bytes_) return fail("built from a different model file (size)");
+    const uint64_t NE = (uint64_t) (g_.n_layers * g_.n_experts);
+    if (H.n == 0 || H.n > NE || H.data < sizeof H + H.n * sizeof(MirrorEnt) || (H.data & 4095)) return fail("bad header");
+    const size_t tb = (size_t) H.data;
+    uint8_t* t = (uint8_t*) ds41_sys::aligned_alloc(4096, tb);
+    std::unique_ptr<uint8_t, void (*)(void*)> tg(t, ds41_sys::aligned_free);
+    for (size_t got = 0; got < tb;) {
+        const ssize_t k = ds41_sys::pread(fd, t + got, tb - got, (int64_t) got);
+        if (k <= 0) return fail("short index");
+        got += (size_t) k;
+    }
+    std::vector<uint64_t> mo(NE, ~0ull);
+    uint64_t end = H.data;
+    for (uint64_t i = 0; i < H.n; ++i) {
+        MirrorEnt x;
+        std::memcpy(&x, t + sizeof H + i * sizeof x, sizeof x);
+        if (x.l < 0 || x.l >= g_.n_layers || x.e < 0 || x.e >= g_.n_experts || (x.off & 4095) || x.off < H.data)
+            return fail("bad index entry");
+        mo[(size_t) (x.l * g_.n_experts + x.e)] = x.off;
+        end = std::max<uint64_t>(end, x.off + ((expert_bytes(x.l, x.e) + 4095) & ~(uint64_t) 4095));
+    }
+    if (end > (uint64_t) st.st_size) return fail("truncated (" + std::to_string(st.st_size) + " of " + std::to_string(end) + " bytes)");
+    const char* ck = std::getenv("STRATA_BLOB_MIRROR_CHECK");
+    uint64_t nchk = ck ? (uint64_t) std::max(0, std::atoi(ck)) : 8;
+    if (nchk == 0 || nchk > H.n) nchk = H.n;
+    std::vector<uint8_t> a(max_);
+    for (uint64_t k = 0; k < nchk; ++k) {
+        MirrorEnt x;
+        std::memcpy(&x, t + sizeof H + (nchk > 1 ? k * (H.n - 1) / (nchk - 1) : 0) * sizeof x, sizeof x);
+        const size_t n = expert_bytes(x.l, x.e);
+        read(x.l, x.e, a.data());
+        const size_t span = (n + 4095) & ~(size_t) 4095;
+        uint8_t* m = (uint8_t*) ds41_sys::aligned_alloc(4096, span);
+        std::unique_ptr<uint8_t, void (*)(void*)> mg(m, ds41_sys::aligned_free);
+        size_t got = 0;
+        while (got < span) {
+            const ssize_t r = ds41_sys::pread(fd, m + got, span - got, (int64_t) (x.off + got));
+            if (r <= 0) break;
+            got += (size_t) r;
+        }
+        if (got < n || std::memcmp(a.data(), m, n) != 0)
+            return fail("blob (" + std::to_string(x.l) + ", " + std::to_string(x.e) + ") differs from the model file");
+    }
+    const char* sh = std::getenv("STRATA_BLOB_MIRROR_SHARE");
+    if (sh && sh[0]) mshare_ = std::max(0, std::min(1000, (int) std::lround(std::atof(sh) * 1000.0)));
+    const char* ps = std::getenv("STRATA_BLOB_MIRROR_PART_SHARE");
+    mpshare_ = ps && ps[0] ? std::max(0, std::min(1000, (int) std::lround(std::atof(ps) * 1000.0))) : mshare_;
+    moff_.swap(mo);
+    mirrored_ = (int64_t) H.n;
+    mfd_ = fd;
+    std::fprintf(stderr, "blob mirror: %s - %lld experts (%.1f GiB), share %.3f of each mirrored blob's parts (%.3f for decode reads)\n",
+                 path, (long long) H.n, (double) (end - H.data) / 1073741824.0, mshare_ / 1000.0, mpshare_ / 1000.0);
+    return true;
+}
+
+bool Ds41Exl3Blobs::build_mirror(const std::string& out, const std::vector<std::pair<int32_t, int32_t>>& order,
+                                 uint64_t budget, std::string& err) const {
+    if (fd_ < 0) { err = "source not open"; return false; }
+    constexpr uint64_t kMirrAlign = 131072ull;
+    std::vector<MirrorEnt> ent;
+    std::vector<uint8_t> seen((size_t) (g_.n_layers * g_.n_experts), 0);
+    uint64_t bytes = 0;
+    for (const auto& le : order) {
+        if (le.first < 0 || le.first >= g_.n_layers || le.second < 0 || le.second >= g_.n_experts) continue;
+        uint8_t& sn = seen[(size_t) (le.first * g_.n_experts + le.second)];
+        if (sn) continue;
+        sn = 1;
+        const uint64_t b = (expert_bytes(le.first, le.second) + kMirrAlign - 1) & ~(kMirrAlign - 1);
+        if (bytes + b > budget) break;
+        ent.push_back({le.first, le.second, 0});
+        bytes += b;
+    }
+    const uint64_t data = (sizeof(MirrorHead) + ent.size() * sizeof(MirrorEnt) + kMirrAlign - 1) & ~(kMirrAlign - 1);
+    uint64_t at = data;
+    for (MirrorEnt& x : ent) {
+        x.off = at;
+        at += (expert_bytes(x.l, x.e) + kMirrAlign - 1) & ~(kMirrAlign - 1);
+    }
+    const int fd = ds41_sys::open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+    if (fd < 0) { err = "cannot create " + out + " (O_DIRECT)"; return false; }
+    auto wr = [&](const uint8_t* p, uint64_t n, uint64_t off) {
+        while (n) {
+            const ssize_t k = ds41_sys::pwrite(fd, p, (size_t) std::min<uint64_t>(n, 1u << 30), (int64_t) off);
+            if (k <= 0) return false;
+            p += k;
+            off += (uint64_t) k;
+            n -= (uint64_t) k;
+        }
+        return true;
+    };
+    {
+        uint8_t* h = (uint8_t*) ds41_sys::aligned_alloc(4096, (size_t) data);
+        std::memset(h, 0, (size_t) data);
+        MirrorHead H;
+        std::memcpy(H.magic, "S41MIRR1", 8);
+        H.src_size = src_bytes_;
+        H.n = ent.size();
+        H.data = data;
+        std::memcpy(h, &H, sizeof H);
+        std::memcpy(h + sizeof H, ent.data(), ent.size() * sizeof(MirrorEnt));
+        const bool ok = wr(h, data, 0);
+        ds41_sys::aligned_free(h);
+        if (!ok) { ds41_sys::close(fd); err = "header write failed"; return false; }
+    }
+    constexpr size_t kB = 48;
+    const size_t stride = (max_ + (size_t) kMirrAlign - 1u) & ~((size_t) kMirrAlign - 1u);
+    uint8_t* buf[2] = {(uint8_t*) ds41_sys::aligned_alloc(4096, kB * stride), (uint8_t*) ds41_sys::aligned_alloc(4096, kB * stride)};
+    auto fill = [&](size_t b0, uint8_t* dst) {
+        const size_t n = std::min(kB, ent.size() - b0);
+        constexpr int P = 8;
+        std::atomic<size_t> nx{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 16; ++t)
+            th.emplace_back([&]() {
+                for (size_t q; (q = nx.fetch_add(1)) < n * P;) {
+                    const MirrorEnt& x = ent[b0 + q / P];
+                    uint8_t* d = dst + (q / P) * stride;
+                    if (q % P == 0) std::memset(d + expert_bytes(x.l, x.e), 0, stride - expert_bytes(x.l, x.e));
+                    read_part_cap(x.l, x.e, (int) (q % P), P, d, stride);
+                }
+            });
+        for (auto& t : th) t.join();
+    };
+    const double t0 = now_ms();
+    bool ok = true;
+    if (!ent.empty()) fill(0, buf[0]);
+    for (size_t b0 = 0, k = 0; b0 < ent.size() && ok; b0 += kB, ++k) {
+        std::thread next;
+        if (b0 + kB < ent.size()) next = std::thread(fill, b0 + kB, buf[(k + 1) & 1]);
+        const size_t n = std::min(kB, ent.size() - b0);
+        for (size_t i = 0; i < n && ok; ++i) {
+            const MirrorEnt& x = ent[b0 + i];
+            ok = wr(buf[k & 1] + i * stride, (expert_bytes(x.l, x.e) + kMirrAlign - 1) & ~(kMirrAlign - 1), x.off);
+        }
+        if (next.joinable()) next.join();
+        if ((k % 40) == 0 || b0 + n == ent.size()) {
+            const double sec = std::max(1e-3, (now_ms() - t0) / 1000.0);
+            std::fprintf(stderr, "\rbuild-mirror: %zu / %zu experts, %.1f GB/s   ", b0 + n, ent.size(),
+                         (double) (ent[b0 + n - 1].off + expert_bytes(ent[b0 + n - 1].l, ent[b0 + n - 1].e) - data) / 1e9 / sec);
+        }
+    }
+    std::fprintf(stderr, "\n");
+    ds41_sys::aligned_free(buf[0]);
+    ds41_sys::aligned_free(buf[1]);
+    ds41_sys::fsync(fd);
+    ds41_sys::close(fd);
+    if (!ok) { err = "write failed"; return false; }
     return true;
 }
 
@@ -12401,15 +12576,16 @@ size_t Ds41Exl3Blobs::blob_bytes(int64_t l) const {
     return m;
 }
 
-bool Ds41Exl3Blobs::read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const {
-    if (dfd_ < 0 || !scratch || n == 0) return false;
+bool Ds41Exl3Blobs::read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes, int fd) const {
+    const int rfd = fd >= 0 ? fd : dfd_;
+    if (rfd < 0 || !scratch || n == 0) return false;
     const uint64_t a0 = off & ~4095ull;
     const size_t lead = (size_t) (off - a0);
     const size_t want = (lead + n + 4095u) & ~(size_t) 4095u;
     if (want > scratch_bytes) return false;
     size_t got = 0;
     while (got < want) {
-        const ssize_t k = ds41_sys::pread(dfd_, scratch + got, want - got, (int64_t) (a0 + got));
+        const ssize_t k = ds41_sys::pread(rfd, scratch + got, want - got, (int64_t) (a0 + got));
         if (k <= 0) return false;
         got += (size_t) k;
     }
@@ -12424,6 +12600,12 @@ void Ds41Exl3Blobs::read(int64_t layer, int64_t expert, uint8_t* dst) const {
 
 void Ds41Exl3Blobs::read_staged(int64_t layer, int64_t expert, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const {
     const size_t i = (size_t) (layer * g_.n_experts + expert);
+    if (mfd_ >= 0 && moff_[i] != ~0ull) {
+        const uint64_t k = rr_.fetch_add(1, std::memory_order_relaxed);
+        if (((k + 1) * (uint64_t) mshare_) / 1000 != (k * (uint64_t) mshare_) / 1000) {
+            if (read_direct(moff_[i], bytes_[i], dst, scratch, scratch_bytes, mfd_)) return;
+        }
+    }
     if (direct_ok_ && read_direct(off_[i], bytes_[i], dst, scratch, scratch_bytes)) return;
     pread_all(fd_, dst, off_[i], bytes_[i]);
 }
@@ -12446,17 +12628,30 @@ void Ds41Exl3Blobs::read_part_cap(int64_t layer, int64_t expert, int part, int n
 
 void Ds41Exl3Blobs::read_range_cap(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts,
                                    uint8_t* dst, size_t cap) const {
-    (void) part; (void) nparts;
     if (lo >= hi) return;
     const size_t i = (size_t) (layer * g_.n_experts + expert);
-    const uint64_t base = off_[i];
-    if (part_direct_ && direct_ok_) {
+    uint64_t base = off_[i];
+    int rfd = dfd_;
+    if (part_direct_ && mfd_ >= 0 && moff_[i] != ~0ull) {
+        bool to_m = false;
+        if (nparts > 1) {
+            to_m = (((uint64_t) (part + 1) * (uint64_t) mpshare_) / 1000) != (((uint64_t) part * (uint64_t) mpshare_) / 1000);
+        } else {
+            const uint64_t k = rr_.fetch_add(1, std::memory_order_relaxed);
+            to_m = (((k + 1) * (uint64_t) mshare_) / 1000) != ((k * (uint64_t) mshare_) / 1000);
+        }
+        if (to_m) {
+            base = moff_[i];
+            rfd = mfd_;
+        }
+    }
+    if (part_direct_ && rfd >= 0) {
         const uint64_t hr = (hi + 4095u) & ~(uint64_t) 4095u;
-        if (cap >= hr && (lo & 4095u) == 0 && (((uintptr_t) (dst + lo)) & 4095u) == 0) {
+        if ((cap >= hr || hi == hr) && (lo & 4095u) == 0 && (((uintptr_t) (dst + lo)) & 4095u) == 0) {
             const uint64_t want = hr - lo;
             uint64_t got = 0;
             while (got < want) {
-                const ssize_t k = ds41_sys::pread(dfd_, dst + lo + got, (size_t) (want - got),
+                const ssize_t k = ds41_sys::pread(rfd, dst + lo + got, (size_t) (want - got),
                                                   (int64_t) (base + lo + got));
                 if (k <= 0) break;
                 got += (size_t) k;
@@ -12464,12 +12659,12 @@ void Ds41Exl3Blobs::read_range_cap(int64_t layer, int64_t expert, uint64_t lo, u
             if (got == want) return;
         }
         if (uint8_t* bb = take_bounce()) {
-            const bool ok = read_direct(base + lo, (size_t) (hi - lo), dst + lo, bb, scratch_);
+            const bool ok = read_direct(base + lo, (size_t) (hi - lo), dst + lo, bb, scratch_, rfd);
             give_bounce(bb);
             if (ok) return;
         }
     }
-    pread_all(fd_, dst + lo, base + lo, hi - lo);
+    pread_all(fd_, dst + lo, off_[i] + lo, hi - lo);
 }
 
 std::vector<std::pair<int32_t, int32_t>> ds41_read_ranked(const std::string& path, std::string& err) {

@@ -381,15 +381,26 @@ public:
     void advise(int64_t layer, int64_t expert) const override;
     const Ds41MoeGeom& geom() const { return g_; }
     size_t expert_bytes(int64_t l, int64_t e) const;
+    int64_t mirrored() const { return mirrored_; }
+    bool build_mirror(const std::string& out, const std::vector<std::pair<int32_t, int32_t>>& order, uint64_t budget,
+                      std::string& err) const;
 
 private:
     uint8_t* take_bounce() const;
     void give_bounce(uint8_t* p) const;
-    bool read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes) const;
+    bool read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes, int fd = -1) const;
+    bool open_mirror(const char* path, std::string& err);
 
     std::string path_;
     int fd_ = -1;
     int dfd_ = -1;
+    int mfd_ = -1;
+    uint64_t src_bytes_ = 0;
+    int64_t mirrored_ = 0;
+    int mshare_ = 500;
+    int mpshare_ = 500;
+    std::vector<uint64_t> moff_;
+    mutable std::atomic<uint64_t> rr_{0};
     bool direct_ok_ = false;
     bool part_direct_ = true;
     size_t scratch_ = 0;

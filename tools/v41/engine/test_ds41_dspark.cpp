@@ -22,12 +22,13 @@
 #include <vector>
 
 int main(int argc, char ** argv) {
-    std::string side, model, mainf, genf, dump;
+    std::string side, exl3_dsp, model, mainf, genf, dump;
     int max = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
         if (a == "--sidecar") side = nx();
+        else if (a == "--exl3-dspark") exl3_dsp = nx();
         else if (a == "-m") model = nx();
         else if (a == "--main") mainf = nx();
         else if (a == "--gen") genf = nx();
@@ -48,6 +49,7 @@ int main(int argc, char ** argv) {
     Ds41DSparkConfig cfg;
     cfg.backend = be;
     cfg.sidecar = side;
+    cfg.exl3_pack = exl3_dsp;
     cfg.main_gguf = model;
     Ds41DSpark ds;
     std::string err;
