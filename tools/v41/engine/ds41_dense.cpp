@@ -3525,7 +3525,7 @@ static bool engram_ready(Ds41Dense::Impl & im) {
     // STRATA_DS41_ENGRAM_AHEAD: eng_rows is free again (the copy above is synchronous): the next chunk's reads go
     // into it now.  Its tokens are recorded first (positions past this pass: they take no part in this pass's hashes,
     // which start() took already, and the next pass sets them again before anything hashes them)
-    if (engram_ahead_on() && !im.eng_next_tids.empty() && !im.vision && !im.eng_ahead) {
+    if (engram_ahead_on() && !im.eng_next_tids.empty() && im.n_vis == 0 && !im.eng_ahead) {
         const int nn = (int) im.eng_next_tids.size();
         for (int t = 0; t < nn; ++t) im.engram.set_token(im.eng_next_pos0 + t, im.eng_next_tids[(size_t) t]);
         im.eng_ahead = im.engram.start(im.eng_next_pos0, nn, im.eng_rows, im.err);
@@ -3762,7 +3762,7 @@ void Ds41Dense::engram_next(const int * tids, int n, int pos0) {
     Impl & im = *p_;
     im.eng_next_tids.clear();
     // only a prompt-sized chunk (> 64 rows: a smaller pass reads its rows synchronously into eng_rows) of text
-    if (!engram_ahead_on() || !im.engram.enabled() || im.vision || !tids || n <= 64 || pos0 < 0 ||
+    if (!engram_ahead_on() || !im.engram.enabled() || im.n_vis > 0 || !tids || n <= 64 || pos0 < 0 ||
         (int64_t) pos0 + n > im.cfg.ctx_max) return;
     im.eng_next_tids.assign(tids, tids + n);
     im.eng_next_pos0 = pos0;

@@ -831,6 +831,8 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> & 
 
     out.resize((size_t) nel);
     b->uniq.resize((size_t) nel); b->packed.resize((size_t) nel); b->run_begin.resize((size_t) nel);
+    std::vector<std::vector<ReadGroup>> eg((size_t) nel);
+    size_t total_groups = 0;
     for (int64_t e = 0; e < nel; ++e) {
         const Table & T = tables_[(size_t) e];
         out[(size_t) e].assign((size_t) (m * dim), 0.0f);   // reuses the caller's capacity - no per-pass allocation
@@ -891,8 +893,20 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> & 
             const uint64_t w1 = bw + (uint64_t) uq[j - 1] * (uint64_t) wb + (uint64_t) wb;
             const uint64_t s0 = bs + (uint64_t) uq[i] * (uint64_t) srsz;
             const uint64_t s1 = bs + (uint64_t) uq[j - 1] * (uint64_t) srsz + (uint64_t) srsz;
-            b->groups.push_back(ReadGroup{ e, w0, s0, (uint32_t) (w1 - w0), (uint32_t) (s1 - s0), (uint32_t) i, (uint32_t) (j - i) });
+            eg[(size_t) e].push_back(ReadGroup{ e, w0, s0, (uint32_t) (w1 - w0), (uint32_t) (s1 - s0), (uint32_t) i, (uint32_t) (j - i) });
+            ++total_groups;
             i = j;
+        }
+    }
+    b->groups.reserve(total_groups);
+    const uint64_t slices = (uint64_t) std::max<int64_t>(1, 4 * std::max<int64_t>(1, nthreads_));
+    for (uint64_t s = 0; s < slices; ++s) {
+        for (int64_t e = 0; e < nel; ++e) {
+            const auto & ge = eg[(size_t) e];
+            const uint64_t ne = (uint64_t) ge.size();
+            const size_t g0 = (size_t) (ne * s / slices);
+            const size_t g1 = (size_t) (ne * (s + 1) / slices);
+            if (g0 < g1) b->groups.insert(b->groups.end(), ge.begin() + (std::ptrdiff_t) g0, ge.begin() + (std::ptrdiff_t) g1);
         }
     }
     if (!b->groups.empty() || !b->hits.empty()) {
