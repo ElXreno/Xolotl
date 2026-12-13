@@ -1403,7 +1403,7 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
     // MMVQ launch for gate and up (the two clamps below keep it from matching).  Batches keep the old graph.
     static const bool shexp_glu = env_on("STRATA_SHEXP_GLU", false);
     static const bool passv_fuse = env_on("STRATA_PASSV_FUSE", false);
-    if (im.lora_on(il) || im.ua_on(il)) {   // --loop-adapter / --lora: w1 (gate) / w3 (up) LoRA before the clamps, w2 (down) on the activation
+    if (im.lora_on(il) || im.UA(il, "shexp_w1") || im.UA(il, "shexp_w3")) {
         ggml_tensor * up = loop_lora(im, gc, il, "shexp_w3", ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn), fn);
         ggml_tensor * gt = loop_lora(im, gc, il, "shexp_w1", ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn), fn);
         if (lim > 0) {
@@ -1416,7 +1416,8 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
     if (shexp_glu && lim > 0 && (fn->ne[1] == 1 || (passv_fuse && fn->ne[1] <= 8))) {
         ggml_tensor * gt1 = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
         ggml_tensor * up1 = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
-        return ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt1, up1, lim));
+        ggml_tensor * act = ggml_swiglu_clamp(gc, gt1, up1, lim);
+        return loop_lora(im, gc, il, "shexp_w2", ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), act), act);
     }
     ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
     ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
@@ -1424,7 +1425,8 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
         up = ggml_clamp(gc, up, -lim, lim);
         gt = ggml_clamp(gc, gt, NEG_INF, lim);
     }
-    return ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
+    ggml_tensor * act = ggml_swiglu_split(gc, gt, up);
+    return loop_lora(im, gc, il, "shexp_w2", ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), act), act);
 }
 
 // STRATA_DS41_SHEXP_LATE: shexp[:, 0..n) = the shared expert of o_fn[:, 0..n) (attn_router's columns)

@@ -375,6 +375,7 @@ inline int ring_budget_slots() {
     return (int) (n <= 0 ? 0 : (n > cap ? cap : n));
 }
 inline int ring_slots(size_t T) {
+    if (core::exl3_active()) return 0;
     const char* v = std::getenv("STRATA_PREFILL_RING");
 #if defined(STRATA_USE_HIP)
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; STRATA_HIP_WMMA=1 or auto elsewhere / forced, on a card that
@@ -396,7 +397,7 @@ inline int ring_slots(size_t T) {
 }
 // The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
-inline int stage_slots(size_t T) { return std::max(ring_slots(T), STAGE_GRP); }
+inline int stage_slots(size_t T) { return core::exl3_active() ? 0 : std::max(ring_slots(T), STAGE_GRP); }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
 // BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
@@ -5425,7 +5426,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::vector<int> stage_of(order.size(), -1);
                         // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
                         std::vector<int> job_of(order.size(), -1);
-                        if (!stream_all) {
+                        if (!stream_all && !core::exl3_active()) {
                             std::vector<Stager::Job> js;
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
@@ -5459,8 +5460,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             m.stager->start(std::move(js));
                         }
-                        StagerDone stager_done{stream_all ? nullptr : m.stager.get()};
+                        StagerDone stager_done{(stream_all || core::exl3_active()) ? nullptr : m.stager.get()};
                         auto stage_one = [&](size_t j) -> bool {
+                            if (core::exl3_active()) return true;
                             const int32_t e = order[j];
                             const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                             if (resident) return true;
@@ -5791,8 +5793,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int32_t e = order[j];
                                 if (stage_of[j] < 0) {
                                     ++stats_.experts_resident;
-                                    if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
-                                                 m.host_res[(size_t) l * m.g->n_expert + e])) return false;
+                                    const int32_t cslot = core::exl3_active() ? -1 : m.host_res[(size_t) l * m.g->n_expert + e];
+                                    if (!compute(j, cslot >= 0 ? m.cache->device_slot(cslot) : nullptr, -1, cslot)) return false;
                                 } else {
                                     if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
                                         pt.mark(kPfWaitCopy, cs);
@@ -6696,7 +6698,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         std::vector<int32_t> uniq;
         for (int32_t e = 0; e < NE; ++e)
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
-        auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0; };
+        auto resident = [&](int32_t e) { return core::exl3_active() || (m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0); };
         // the stager was started with every streamed expert of the layer when its attention halves began (the
         // prefetch); an expert the routing skipped is never waited for (a later job's issue covers its buffer)
         std::vector<int> job_of(uniq.size(), -1), stage_of(uniq.size(), -1);
@@ -6870,7 +6872,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     ++staged;
                 }
                 if (stage_of[u] < 0) {
-                    blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NE + e]);
+                    blob_dev = core::exl3_active() ? nullptr : m.cache->device_slot(m.host_res[(size_t) l * NE + e]);
                     ++stats_.experts_resident;
                     ++lm_resident;
                 } else {

@@ -4039,7 +4039,14 @@ int main(int argc, char** argv) {
         o.native_ple_key = false;
         // all resident: no admission policy, no profile fill, no per-layer ranges
         o.expert_cache_per_layer = false;
-        if (!o.expert_profile.empty()) {
+        o.no_prefill_borrow = true;
+        if (o.prefill_auto) {
+            o.prefill_auto = false;
+            o.prefill_chunk = 2048;
+        }
+        const char* exl3_gib = std::getenv("XOLOTL_EXL3_EXPERT_GIB");
+        const bool exl3_ram_tier = exl3_gib != nullptr && (std::atof(exl3_gib) > 0.0 || std::strcmp(exl3_gib, "auto") == 0);
+        if (!o.expert_profile.empty() && !exl3_ram_tier) {
             std::fprintf(stderr, "strata generate: EXL3: --expert-profile is ignored (every expert is resident)\n");
             o.expert_profile.clear();
         }
@@ -6555,6 +6562,7 @@ int main(int argc, char** argv) {
     strata::core::MtpDrafter mtp;
 #if defined(STRATA_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2 (the CLI spec loop, and Xolotl serve on one card)
+    strata::core::NativeHead exl3_dhead;
     bool use_df2 = false;
 #else
     constexpr bool use_df2 = false;     // no DFlash2 kernels in this build (Metal, SYCL)
@@ -6636,6 +6644,16 @@ int main(int argc, char** argv) {
                 df2.set_head_q4(!o.draft_q4.empty());   // --draft-q4: before bind
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr ? last_st->dev : 0, err)) {
                     use_df2 = true;
+                    if (exl3_mode && !multi_gpu) {
+                        const std::string vocab = o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
+                        if (!exl3_draft_head(wt, exl3_dhead, err) || !df2.bind(wt, &exl3_dhead, vocab, err)) {
+                            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+                            exl3_dhead.unload();
+                            use_df2 = false;
+                        } else if (df2.owns_head()) {
+                            exl3_dhead.unload();
+                        }
+                    }
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
                     // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -7421,29 +7439,49 @@ int main(int argc, char** argv) {
         // RAM tier (12 Dec 2026): XOLOTL_EXL3_EXPERT_GIB=<GiB> keeps only that much of the experts in VRAM, hottest first
         // by --expert-profile (then table order); the rest stay in pinned host RAM, read by the kernels over PCIe.
         exl3_vram.assign(exl3_model.expert_pairs(), 1);
-        if (const char* v = std::getenv("XOLOTL_EXL3_EXPERT_GIB"); v != nullptr && std::atof(v) > 0.0) {
-            const uint64_t budget = (uint64_t) (std::atof(v) * 1073741824.0);
+        if (const char* v = std::getenv("XOLOTL_EXL3_EXPERT_GIB");
+            v != nullptr && (std::atof(v) > 0.0 || std::strcmp(v, "auto") == 0)) {
             const auto& pairs = exl3_model.experts();
-            std::vector<int64_t> pidx((size_t) (g.n_layers * g.n_expert), -1);
-            for (size_t i = 0; i < pairs.size(); ++i) pidx[(size_t) (pairs[i].layer * g.n_expert + pairs[i].expert)] = (int64_t) i;
-            std::vector<int64_t> order;
-            std::vector<char> seen(pairs.size(), 0);
-            for (const auto& pr : profile) {
-                const int64_t i = pidx[(size_t) ((int64_t) pr.first * g.n_expert + pr.second)];
-                if (i >= 0 && !seen[(size_t) i]) { seen[(size_t) i] = 1; order.push_back(i); }
+            uint64_t total_all = 0;
+            for (const auto& p : pairs)
+                total_all += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) p.bytes, slot_guard);
+            uint64_t budget = 0;
+            if (std::strcmp(v, "auto") == 0) {
+                const size_t free_b = strata::core::device_free_bytes();
+                const char* r_env = std::getenv("XOLOTL_EXL3_VRAM_RESERVE_MIB");
+                const uint64_t res_mib = (r_env != nullptr && std::atoi(r_env) > 0) ? (uint64_t) std::atoi(r_env) : 1152ull;
+                const uint64_t pf_need = o.prefill_chunk > 0
+                    ? strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, false) : 0;
+                const uint64_t hold = pf_need + (res_mib << 20);
+                budget = free_b > hold ? (uint64_t) free_b - hold : 0;
+                std::fprintf(stderr, "strata generate: EXL3 auto VRAM: %.2f GiB free, %.0f MiB prefill (chunk %lld) + %llu MiB reserve -> %.2f GiB budget (full %.2f GiB)\n",
+                             (double) free_b / 1073741824.0, (double) pf_need / 1048576.0, (long long) o.prefill_chunk,
+                             (unsigned long long) res_mib, (double) budget / 1073741824.0, (double) total_all / 1073741824.0);
+            } else {
+                budget = (uint64_t) (std::atof(v) * 1073741824.0);
             }
-            for (size_t i = 0; i < pairs.size(); ++i) if (!seen[i]) order.push_back((int64_t) i);
-            std::fill(exl3_vram.begin(), exl3_vram.end(), 0);
-            uint64_t used = 0;
-            for (const int64_t i : order) {
-                const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) pairs[(size_t) i].bytes, slot_guard);
-                if (used + b > budget) continue;
-                used += b;
-                exl3_vram[(size_t) i] = 1;
+            if (budget < total_all) {
+                std::vector<int64_t> pidx((size_t) (g.n_layers * g.n_expert), -1);
+                for (size_t i = 0; i < pairs.size(); ++i) pidx[(size_t) (pairs[i].layer * g.n_expert + pairs[i].expert)] = (int64_t) i;
+                std::vector<int64_t> order;
+                std::vector<char> seen(pairs.size(), 0);
+                for (const auto& pr : profile) {
+                    const int64_t i = pidx[(size_t) ((int64_t) pr.first * g.n_expert + pr.second)];
+                    if (i >= 0 && !seen[(size_t) i]) { seen[(size_t) i] = 1; order.push_back(i); }
+                }
+                for (size_t i = 0; i < pairs.size(); ++i) if (!seen[i]) order.push_back((int64_t) i);
+                std::fill(exl3_vram.begin(), exl3_vram.end(), 0);
+                uint64_t used = 0;
+                for (const int64_t i : order) {
+                    const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) pairs[(size_t) i].bytes, slot_guard);
+                    if (used + b > budget) continue;
+                    used += b;
+                    exl3_vram[(size_t) i] = 1;
+                }
+                exl3_tiered = true;
+                std::fprintf(stderr, "strata generate: EXL3 RAM tier: %.2f GiB of experts in VRAM (%s), the rest in pinned RAM over PCIe\n",
+                             (double) used / 1073741824.0, profile.empty() ? "table order: no --expert-profile" : "hottest first");
             }
-            exl3_tiered = true;
-            std::fprintf(stderr, "strata generate: EXL3 RAM tier: %.2f GiB of experts in VRAM (%s), the rest in pinned RAM over PCIe\n",
-                         (double) used / 1073741824.0, profile.empty() ? "table order: no --expert-profile" : "hottest first");
         }
         if (exl3_tiered) exl3_model.expert_slot_sizes(sized_slots, exl3_vram);
         else exl3_model.expert_slot_sizes(sized_slots);
@@ -9853,7 +9891,7 @@ int main(int argc, char** argv) {
                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
                          (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
         if (share_pool && stages.empty() && !multi_gpu && share_has_work && !share_default_ok()) share_has_work = false;   // H11
-        strata::prefill::Prefill::arm_cpu_share(share_pool, share_pool && stages.empty() && !multi_gpu && share_has_work);
+        strata::prefill::Prefill::arm_cpu_share(share_pool && !exl3_mode, share_pool && !exl3_mode && stages.empty() && !multi_gpu && share_has_work);
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
@@ -10691,15 +10729,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xolotl serve: --draft dflash2: the verifier keeps no taps here; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
             use_df2 = false;
         }
-        strata::core::NativeHead exl3_dhead;   // EXL3: the draft head's source rows, released after the bind
-        if (use_df2 && exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
-            std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
-            use_df2 = false;
+        if (use_df2 && !df2.is_bound()) {
+            if (exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
+                std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+                use_df2 = false;
+            }
+            if (use_df2 && !df2.bind(last_st != nullptr ? last_st->wt : wt,
+                                     exl3_mode ? &exl3_dhead : last_st != nullptr ? &last_st->head : &native_head,
+                                     o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+                std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n", err.c_str());
+                use_df2 = false;
+            }
+            if (exl3_mode && (!use_df2 || df2.owns_head())) exl3_dhead.unload();
         }
-        if (use_df2 && (!df2.bind(last_st != nullptr ? last_st->wt : wt,
-                                  exl3_mode ? &exl3_dhead : last_st != nullptr ? &last_st->head : &native_head,
-                                  o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err) ||
-                        !df2.prepare(df2_split ? df2.landing() : ver.tap_dev(), err))) {
+        if (use_df2 && !df2.prepare(df2_split ? df2.landing() : ver.tap_dev(), err)) {
             std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n", err.c_str());
             use_df2 = false;
         }
@@ -11185,7 +11228,9 @@ int main(int argc, char** argv) {
                 const std::string value(*entry);
                 if (value.rfind("STRATA_", 0) == 0 || value.rfind("CUDA_", 0) == 0 ||
                     value.rfind("HIP_", 0) == 0 || value.rfind("GGML_", 0) == 0 ||
-                    value.rfind("OMP_", 0) == 0) environment.push_back(value);
+                    value.rfind("OMP_", 0) == 0 || value.rfind("XOLOTL_LORA_STACK=", 0) == 0 ||
+                    value.rfind("XOLOTL_HEAD_LORA=", 0) == 0 || value.rfind("XOLOTL_TENSOR_OVERRIDE=", 0) == 0)
+                    environment.push_back(value);
             }
             std::sort(environment.begin(), environment.end());
             for (const auto& value : environment) arithmetic.str("environment", value);
@@ -18901,8 +18946,8 @@ int main(int argc, char** argv) {
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
     // #1595: not by default when the cache holds every expert (nothing to take)
-    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
-        !multi_gpu && !o.no_pool && o.batch <= 0 &&
+    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool && !exl3_mode,
+        !multi_gpu && !o.no_pool && !exl3_mode && o.batch <= 0 &&
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
         share_default_ok());   // H11   // before the chunk below sizes the loan
     // STRATA_PREFILL_STREAM_PRICED=1 (opt-in until kRoutedExtraMs is calibrated here - see stream_all.hpp): price the
@@ -19430,17 +19475,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
             use_df2 = false;
         }
-        strata::core::NativeHead exl3_dhead;   // EXL3: the draft head's source rows, released after the bind
-        if (use_df2 && exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
-            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
-            use_df2 = false;
-        }
-        if (use_df2 && !df2.bind(wt, exl3_mode ? &exl3_dhead : &native_head,
-                                 o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
-            std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
-                                 "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
-                                 "to the CPU). No drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it).\n", err.c_str());
-            use_df2 = false;
+        if (use_df2 && !df2.is_bound()) {
+            if (exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
+                std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+                use_df2 = false;
+            }
+            if (use_df2 && !df2.bind(wt, exl3_mode ? &exl3_dhead : &native_head,
+                                     o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+                std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
+                                     "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
+                                     "to the CPU). No drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it).\n", err.c_str());
+                use_df2 = false;
+            }
+            if (exl3_mode && (!use_df2 || df2.owns_head())) exl3_dhead.unload();
         }
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "

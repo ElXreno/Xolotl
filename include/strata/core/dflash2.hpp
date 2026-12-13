@@ -82,6 +82,8 @@ public:
     bool prepare(const float* taps_dev, std::string& err);
 
     uint64_t vram_bytes() const { return vram_; }
+    bool is_bound() const { return bound_; }
+    bool owns_head() const { return dhead_ != nullptr; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
     int mask_token() const { return mask_token_; }
