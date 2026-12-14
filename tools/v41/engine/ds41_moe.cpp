@@ -4203,6 +4203,7 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
             used += (double) b;
         }
         if (!sizes.empty()) {
+            im_->shrunk.clear();
             im_->gpu->cache.reset(new strata::core::ExpertCache());
             if (keep_cache_mode()) im_->gpu->cache->set_segment_bytes((int64_t) 64 << 20);   // shrink_cache_for
             if (!im_->gpu->cache->open_sized(sizes, im_->g.n_layers, im_->g.n_experts, err)) return false;
@@ -4218,6 +4219,7 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
     }
     if (!im_->mixed_sizes && im_->gpu && !im_->gpu->cache && want_cache && n_uni > 0) {
         std::vector<int64_t> sizes((size_t) n_uni, im_->blob);
+        im_->shrunk.clear();
         im_->gpu->cache.reset(new strata::core::ExpertCache());
         if (keep_cache_mode()) im_->gpu->cache->set_segment_bytes((int64_t) 64 << 20);
         if (!im_->gpu->cache->open_sized(sizes, im_->g.n_layers, im_->g.n_experts, err)) return false;
@@ -10095,7 +10097,7 @@ const std::vector<int64_t>& Ds41MoeTier::saliency_count() const { return im_->sa
 
 void Ds41MoeTier::release_cache() {
 #if defined(DS4_MOE_CUDA)
-    if (!im_->gpu || !im_->gpu->cache) return;
+    if (!im_->gpu || !im_->gpu->cache) { im_->shrunk.clear(); return; }
     cudaDeviceSynchronize();   // no copy or kernel may still read a slot
     im_->gpu->d3_pending = false;
     im_->gpu->d3_pending_layer = -1;
@@ -10127,6 +10129,7 @@ void Ds41MoeTier::release_cache() {
     im_->admitted = 0;
     im_->pf_n = 0;             // staged prefetches are keyed by expert, not slot - but they belong to the old decode
     im_->vlast.clear();        // the LRU order restarts from the next seed (lru_seed_order)
+    im_->shrunk.clear();
 #endif
 }
 
