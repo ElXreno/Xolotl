@@ -42,7 +42,37 @@ _CALLS_END = re.compile(rf"</{_M}(?:tool_|function_)?calls\s*>")
 _INVOKE = re.compile(rf'<{_M}invoke\s+name\s*=\s*"(?P<name>[^"]*)"\s*>')
 _INVOKE_END = re.compile(rf"</{_M}invoke\s*>")
 _PARAM = re.compile(rf'<{_M}parameter\s+name\s*=\s*"(?P<name>[^"]*)"(?:\s+string\s*=\s*"(?P<s>true|false)")?\s*>')
+_PARAM_HEAD = re.compile(rf'<{_M}parameter\s+name\s*=\s*"(?P<name>[^"]*)"')
+_PARAM_TAIL = re.compile(r'(?:\s+string\s*=\s*"(?P<s>true|false)")?\s*>')
+_PARAM_NO_GT = re.compile(r'(?:\s+string\s*=\s*"(?P<s>true|false)")?(?:[ \t]*\r?\n|[ \t])')
 _PARAM_END = re.compile(rf"</{_M}parameter\s*>")
+
+
+def _could_be_param_tail(rest: str) -> bool:
+    s = rest.lstrip()
+    if not s:
+        return True
+    if "string".startswith(s):
+        return rest[0].isspace()
+    if not (rest[0].isspace() and s.startswith("string")):
+        return False
+    s = s[6:].lstrip()
+    if not s:
+        return True
+    if not s.startswith("="):
+        return False
+    s = s[1:].lstrip()
+    if not s:
+        return True
+    if not s.startswith('"'):
+        return False
+    s = s[1:]
+    for kw in ("true", "false"):
+        if kw.startswith(s):
+            return True
+        if s.startswith(kw + '"') and s[len(kw) + 1:].strip() == "":
+            return True
+    return False
 # a tag cut short is held while it can still become one of those: "<", "<｜DS", '<｜DSML｜ invoke name="get_we'
 # `_could_still_be_a_tag` is called only when `_tag_end(s) < 0` (so any `>` present is inside double quotes).
 _PARTIAL = re.compile(r"^</?(?:｜(?:D(?:S(?:M(?:L(?:｜[^<]*)?)?)?)?)?)?$")
@@ -201,10 +231,33 @@ class DsmlTranslator:
             if line.lstrip().startswith("```"):
                 self.fenced = not self.fenced
 
+    def _open_param(self, name: str, s_attr: str | None, head: str, rest_off: int,
+                    outl: list[tuple[str, object]]) -> bool:
+        self.buf = self.buf[rest_off:]
+        self.state = "param"
+        if self.on_param is not None:
+            self.on_param(self.tool, name, s_attr != "false")
+        outl.append(("param_open", (name, s_attr, head)))
+        return True
+
     def _tag(self, outl: list[tuple[str, object]]):
         """Handle the tag at the start of self.buf.  Returns True (a tag was consumed), "wait" (it may still become
         one) or None (it is not one)."""
         s = self.buf
+        if self.state in ("calls", "invoke"):
+            mh = _PARAM_HEAD.match(s)
+            if mh is not None:
+                rest = s[mh.end():]
+                mt = _PARAM_TAIL.match(rest)
+                if mt is not None:
+                    end = mh.end() + mt.end()
+                    return self._open_param(mh.group("name"), mt.group("s"), s[:end], end, outl)
+                if len(s) <= _TAG_MAX and _could_be_param_tail(rest):
+                    return "wait"
+                mn = _PARAM_NO_GT.match(rest)
+                if mn is not None:
+                    end = mh.end() + mn.end()
+                    return self._open_param(mh.group("name"), mn.group("s"), s[:end], end, outl)
         gt = _tag_end(s)
         if gt < 0:
             return "wait" if _could_still_be_a_tag(s) else None
@@ -488,6 +541,12 @@ class DsmlOutputParser(OutputParser):
                     out.append(Event("tool_call", call=call))
                     self.state, self.lead = "content", True
             elif kind == "text":
+                if self._rcall is not None:
+                    self._rcall["raw"].append(payload)
+                    continue
+                if self._dcall is not None:
+                    self._draw.append(payload)
+                    continue
                 if self._rblock_raw and self.state == "reasoning":
                     raw_rb = "".join(self._rblock_raw)
                     self._rblock_raw = []

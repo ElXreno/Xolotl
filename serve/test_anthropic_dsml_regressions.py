@@ -131,6 +131,74 @@ class DsmlPerCallSchemaRegressions(unittest.TestCase):
                 args = [e.call.arguments for e in evs if e.kind == "tool_call"]
                 self.assertEqual(args, [{"addr": "007", "depth": 3}])
 
+    def test_missing_gt_on_parameter_recovers_and_never_splits_anthropic_tool_json(self):
+        from serve.server import anthropic_events
+
+        tools = [{"name": "bash", "description": "", "parameters": {
+            "type": "object",
+            "properties": {"command": {"type": "string"}, "notify_after_s": {"type": "integer"}},
+        }}]
+
+        class DummySvc:
+            def model_for(self, req):
+                return "ds41"
+
+        cases = [
+            (
+                "ok</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n"
+                "<｜DSML｜ parameter name=\"command\" string=\"true\">echo hi</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter name=\"notify_after_s\" 240</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                {"command": "echo hi", "notify_after_s": 240},
+            ),
+            (
+                "ok</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n"
+                "<｜DSML｜ parameter name=\"command\" string=\"true\">echo hi</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter name=\"notify_after_s\" string=\"false\" 240</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                {"command": "echo hi", "notify_after_s": 240},
+            ),
+            (
+                "ok</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n"
+                "<｜DSML｜ parameter name=\"command\" string=\"true\">echo hi</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter broken>240</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                {"command": "echo hi"},
+            ),
+        ]
+
+        for sample, expected_args in cases:
+            for step in (1, 3, 7, 1000):
+                with self.subTest(sample=sample[:90], step=step):
+                    p = DsmlOutputParser(thinking=True, tools=tools, stream_tools=True)
+                    evs = []
+                    for i in range(0, len(sample), step):
+                        evs += p.feed(sample[i:i + step])
+                    evs += p.finish("stop")
+                    calls = [e.call for e in evs if e.kind == "tool_call"]
+                    self.assertEqual([(c.name, c.arguments) for c in calls], [("bash", expected_args)])
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content").strip(), "")
+
+                    def fake_run():
+                        for e in evs:
+                            yield ("event", e)
+                        yield ("done", {"finish": "stop", "prompt_tokens": 10, "reused": 0, "completion_tokens": 20})
+
+                    blocks = {}
+                    for ev_type, payload in anthropic_events(
+                        DummySvc(), {"model": "ds41"}, [1] * 10, True, tools, 100, None, run=fake_run()
+                    ):
+                        if ev_type == "content_block_start":
+                            blocks[payload["index"]] = {"type": payload["content_block"]["type"], "json": []}
+                        elif ev_type == "content_block_delta":
+                            d = payload["delta"]
+                            if d["type"] == "input_json_delta":
+                                self.assertEqual(blocks[payload["index"]]["type"], "tool_use")
+                                blocks[payload["index"]]["json"].append(d["partial_json"])
+                    tool_blocks = [b for b in blocks.values() if b["type"] == "tool_use"]
+                    self.assertEqual(len(tool_blocks), 1)
+                    self.assertEqual(json.loads("".join(tool_blocks[0]["json"])), expected_args)
+
 
 class ServerRegressions(unittest.TestCase):
     def test_reasoning_close_retry_skips_when_rescued_tool_call_is_pending(self):
