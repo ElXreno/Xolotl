@@ -55,9 +55,9 @@ __device__ __forceinline__ void states4(uint32_t a, uint32_t b, uint32_t (&s)[8]
     s[7] = b;
 }
 
-template <int K, int G>
+template <int K2, int G>
 __device__ __forceinline__ void states_group(const uint32_t* w, int p, uint32_t* s) {
-    constexpr int NW = 8 * K;
+    constexpr int K = K2 / 2, NW = 4 * K2;
     const int b0 = (p + 257) * K - 16, b2 = b0 + (G - 1) * K + 16;
     const int i0 = b0 >> 5, i2 = (b2 - 1) >> 5, s2 = ((i2 + 1) << 5) - b2;
     const uint32_t a = w[i0 % NW], b = w[i2 % NW];
@@ -65,19 +65,34 @@ __device__ __forceinline__ void states_group(const uint32_t* w, int p, uint32_t*
     for (int j = 0; j < G; ++j) s[G - 1 - j] = fsh(b, a, s2 + j * K);
 }
 
-template <int K>
+template <int K2>
 __device__ __forceinline__ void frag8(const uint32_t* w, int lane, uint32_t (&f)[4]) {
     const int p = lane * 8;
     uint32_t s[8];
-    if constexpr (K == 4) {
+    if constexpr (K2 == 8) {
         states4(w[(lane + 31) & 31], w[lane], s);
-    } else if constexpr (K == 1 || K == 2) {
-        constexpr int NW = 8 * K, per = 32 / (8 * K);
+    } else if constexpr (K2 == 2 || K2 == 4) {
+        constexpr int K = K2 / 2, NW = 4 * K2, per = 32 / (4 * K2);
         const int i1 = lane / per, i0 = (i1 + NW - 1) % NW;
-        const uint32_t b = fsh(w[i1], w[i0], (per - 1 - lane % per) * 8 * K);
+        const uint32_t b = fsh(w[i1], w[i0], (per - 1 - lane % per) * 4 * K2);
 #pragma unroll
         for (int j = 0; j < 8; ++j) s[j] = b >> ((7 - j) * K);
-    } else if constexpr (K == 3) {
+    } else if constexpr (K2 == 5) {
+        constexpr int NW = 20;
+        const int b0 = 626 + 20 * lane, b2 = 660 + 20 * lane;
+        const int i0 = (b0 >> 5) % NW, i2 = ((b2 - 1) >> 5) % NW;
+        const int s2 = (((b2 - 1) >> 5) + 1) * 32 - b2;
+        const uint32_t a = w[i0], b = w[i2];
+        const uint32_t hi = fsh(b, a, s2), lo = fsh(b, a, s2 + 10);
+        s[7] = hi;
+        s[6] = hi >> 3;
+        s[5] = hi >> 5;
+        s[4] = hi >> 8;
+        s[3] = lo;
+        s[2] = lo >> 3;
+        s[1] = lo >> 5;
+        s[0] = lo >> 8;
+    } else if constexpr (K2 == 6) {
         constexpr int NW = 24;
         const int b1 = (p + 257) * 3, b0 = b1 - 16, b2 = b1 + 21;
         const int i0 = b0 >> 5, i2 = (b2 - 1) >> 5, s2 = ((i2 + 1) << 5) - b2;
@@ -88,12 +103,12 @@ __device__ __forceinline__ void frag8(const uint32_t* w, int lane, uint32_t (&f)
             s[7 - j] = hi >> (3 * j);
             s[3 - j] = lo >> (3 * j);
         }
-    } else if constexpr (K == 7) {
+    } else if constexpr (K2 == 14) {
 #pragma unroll
-        for (int g = 0; g < 4; ++g) states_group<K, 2>(w, p + 2 * g, s + 2 * g);
+        for (int g = 0; g < 4; ++g) states_group<K2, 2>(w, p + 2 * g, s + 2 * g);
     } else {
-        states_group<K, 4>(w, p, s);
-        states_group<K, 4>(w, p + 4, s + 4);
+        states_group<K2, 4>(w, p, s);
+        states_group<K2, 4>(w, p + 4, s + 4);
     }
     decode_states_mul1(s, f);
 }
@@ -152,16 +167,16 @@ __device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, flo
 }
 #endif
 
-template <int K>
+template <int K2>
 struct Words {
-    static constexpr int W = 8 * K;
+    static constexpr int W = 4 * K2;
     static constexpr int R = (W + 31) / 32;
 };
 
-template <int K>
+template <int K2>
 __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
-                                           uint32_t (&w)[8][Words<K>::R]) {
-    constexpr int W = Words<K>::W, R = Words<K>::R;
+                                           uint32_t (&w)[8][Words<K2>::R]) {
+    constexpr int W = Words<K2>::W, R = Words<K2>::R;
 #pragma unroll
     for (int s = 0; s < 8; ++s)
 #pragma unroll
@@ -171,24 +186,42 @@ __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, s
         }
 }
 
-template <int K>
-__device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K>::R], uint32_t* st, int lane,
+template <int K2>
+__device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], uint32_t* st, int lane,
                                             uint32_t (&f)[4]) {
-    if constexpr (K == 4) {
+    if constexpr (K2 == 8) {
         uint32_t s[8];
         states4(__shfl_sync(0xffffffffu, w[0], (lane + 31) & 31), w[0], s);
         decode_states_mul1(s, f);
-    } else if constexpr (K == 1 || K == 2) {
-        constexpr int NW = 8 * K, per = 32 / (8 * K);
+    } else if constexpr (K2 == 2 || K2 == 4) {
+        constexpr int K = K2 / 2, NW = 4 * K2, per = 32 / (4 * K2);
         const int i1 = lane / per, i0 = (i1 + NW - 1) % NW;
         const uint32_t hi = __shfl_sync(0xffffffffu, w[0], i0);
         const uint32_t lo = __shfl_sync(0xffffffffu, w[0], i1);
-        const uint32_t b = fsh(lo, hi, (per - 1 - lane % per) * 8 * K);
+        const uint32_t b = fsh(lo, hi, (per - 1 - lane % per) * 4 * K2);
         uint32_t s[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) s[j] = b >> ((7 - j) * K);
         decode_states_mul1(s, f);
-    } else if constexpr (K == 3) {
+    } else if constexpr (K2 == 5) {
+        constexpr int NW = 20;
+        const int b0 = 626 + 20 * lane, b2 = 660 + 20 * lane;
+        const int i0 = (b0 >> 5) % NW, i2 = ((b2 - 1) >> 5) % NW;
+        const int s2 = (((b2 - 1) >> 5) + 1) * 32 - b2;
+        const uint32_t a = __shfl_sync(0xffffffffu, w[0], i0);
+        const uint32_t b = __shfl_sync(0xffffffffu, w[0], i2);
+        const uint32_t hi = fsh(b, a, s2), lo = fsh(b, a, s2 + 10);
+        uint32_t s[8];
+        s[7] = hi;
+        s[6] = hi >> 3;
+        s[5] = hi >> 5;
+        s[4] = hi >> 8;
+        s[3] = lo;
+        s[2] = lo >> 3;
+        s[1] = lo >> 5;
+        s[0] = lo >> 8;
+        decode_states_mul1(s, f);
+    } else if constexpr (K2 == 6) {
         constexpr int NW = 24;
         const int p = lane * 8;
         const int b1 = (p + 257) * 3, b0 = b1 - 16, b2 = b1 + 21;
@@ -205,29 +238,29 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K>::R], ui
         }
         decode_states_mul1(s, f);
     } else {
-        constexpr int W = Words<K>::W, R = Words<K>::R;
+        constexpr int W = Words<K2>::W, R = Words<K2>::R;
         __syncwarp();
 #pragma unroll
         for (int r = 0; r < R; ++r)
             if (W % 32 == 0 || lane + 32 * r < W) st[lane + 32 * r] = w[r];
         __syncwarp();
-        frag8<K>(st, lane, f);
+        frag8<K2>(st, lane, f);
     }
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-template <int K>
-constexpr int kMinBlocksX = K <= 4 ? 4 : 2;
+template <int K2>
+constexpr int kMinBlocksX = K2 <= 8 ? 4 : 2;
 #else
-template <int K>
+template <int K2>
 constexpr int kMinBlocksX = 2;
 #endif
 
-template <int K>
+template <int K2>
 struct BlockSmem {
     alignas(16) __half xb[2 * kTok * kCols];
     alignas(16) float out[kTok * kCols];
-    alignas(16) uint32_t stage[K <= 4 ? 1 : (kWarps * 8 * K)];
+    alignas(16) uint32_t stage[K2 <= 8 ? 1 : (kWarps * 4 * K2)];
 };
 
 template <int K>
@@ -524,11 +557,11 @@ __device__ __forceinline__ void store_acc(const float (&acc)[MT][2][4], float* T
         }
 }
 
-template <int K>
+template <int K2>
 __global__ void __launch_bounds__(kThreads) grouped_tc_gu_kernel(const KGrouped a, __half* __restrict__ h16) {
-    constexpr int W = 8 * K;
+    constexpr int W = 4 * K2;
     __shared__ __align__(16) unsigned char sm[2 * BM * 128 * 4];
-    __shared__ uint32_t stage[K <= 4 ? 1 : kWarps][K <= 4 ? 1 : 64];
+    __shared__ uint32_t stage[K2 <= 8 ? 1 : kWarps][K2 <= 8 ? 1 : 64];
     __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BM * AP};
     float* T[2] = {reinterpret_cast<float*>(sm), reinterpret_cast<float*>(sm) + BM * 128};
     const int ng = *a.n_groups;
@@ -550,7 +583,7 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_gu_kernel(const KGrouped 
                 load_a(a.x, a.ent_tok, nullptr, a.n_embd, r0, nrows, k0,
                        (const uint16_t*) (blob + a.suh[m]), A[m]);
             __syncthreads();
-            if constexpr (K <= 4) {
+            if constexpr (K2 <= 8) {
                 uint32_t wg[8], wu[8];
                 const size_t sstride = (size_t) ld * W;
                 const uint32_t* trg = (const uint32_t*) (blob + a.tr[0]) + ((size_t) (k0 / 16) * ld + g * 8 + warp) * W;
@@ -565,8 +598,8 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_gu_kernel(const KGrouped 
                 for (int s = 0; s < 8; ++s) {
                     uint32_t bg[4], bu[4];
                     uint32_t w0g[1] = {wg[s]}, w0u[1] = {wu[s]};
-                    slice_frags<K>(w0g, nullptr, lane, bg);
-                    slice_frags<K>(w0u, nullptr, lane, bu);
+                    slice_frags<K2>(w0g, nullptr, lane, bg);
+                    slice_frags<K2>(w0u, nullptr, lane, bu);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
                         uint32_t afg[4], afu[4];
@@ -589,7 +622,7 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_gu_kernel(const KGrouped 
                         for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
                         __syncwarp();
                         uint32_t b[4];
-                        frag8<K>(stage[warp], lane, b);
+                        frag8<K2>(stage[warp], lane, b);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
                             uint32_t af[4];
@@ -625,11 +658,11 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_gu_kernel(const KGrouped 
     }
 }
 
-template <int K>
+template <int K2>
 __global__ void __launch_bounds__(kThreads) grouped_tc_down_kernel(const KGrouped a, const __half* __restrict__ h16) {
-    constexpr int W = 8 * K;
+    constexpr int W = 4 * K2;
     __shared__ __align__(16) unsigned char sm[BM * 128 * 4];
-    __shared__ uint32_t stage[K <= 4 ? 1 : kWarps][K <= 4 ? 1 : 64];
+    __shared__ uint32_t stage[K2 <= 8 ? 1 : kWarps][K2 <= 8 ? 1 : 64];
     __half* A = reinterpret_cast<__half*>(sm);
     float* T = reinterpret_cast<float*>(sm);
     const int ng = *a.n_groups;
@@ -650,7 +683,7 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_down_kernel(const KGroupe
             __syncthreads();
             load_a(nullptr, nullptr, h16, a.n_ff, r0, nrows, k0, suh, A);
             __syncthreads();
-            if constexpr (K <= 4) {
+            if constexpr (K2 <= 8) {
                 uint32_t wd[8];
                 const size_t sstride = (size_t) ld * W;
                 const uint32_t* trd = tr + ((size_t) (k0 / 16) * ld + g * 8 + warp) * W;
@@ -662,7 +695,7 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_down_kernel(const KGroupe
                 for (int s = 0; s < 8; ++s) {
                     uint32_t b[4];
                     uint32_t w0[1] = {wd[s]};
-                    slice_frags<K>(w0, nullptr, lane, b);
+                    slice_frags<K2>(w0, nullptr, lane, b);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
                         uint32_t af[4];
@@ -680,7 +713,7 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_down_kernel(const KGroupe
                     for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
                     __syncwarp();
                     uint32_t b[4];
-                    frag8<K>(stage[warp], lane, b);
+                    frag8<K2>(stage[warp], lane, b);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
                         uint32_t af[4];
@@ -709,16 +742,17 @@ __global__ void __launch_bounds__(kThreads) grouped_tc_down_kernel(const KGroupe
 }  // namespace tc
 
 template <template <int> class F, typename... Args>
-bool dispatch_k(int K, Args&&... args) {
-    switch (K) {
-        case 1: F<1>::run(std::forward<Args>(args)...); return true;
+bool dispatch_k2(int K2, Args&&... args) {
+    switch (K2) {
         case 2: F<2>::run(std::forward<Args>(args)...); return true;
-        case 3: F<3>::run(std::forward<Args>(args)...); return true;
         case 4: F<4>::run(std::forward<Args>(args)...); return true;
         case 5: F<5>::run(std::forward<Args>(args)...); return true;
         case 6: F<6>::run(std::forward<Args>(args)...); return true;
-        case 7: F<7>::run(std::forward<Args>(args)...); return true;
         case 8: F<8>::run(std::forward<Args>(args)...); return true;
+        case 10: F<10>::run(std::forward<Args>(args)...); return true;
+        case 12: F<12>::run(std::forward<Args>(args)...); return true;
+        case 14: F<14>::run(std::forward<Args>(args)...); return true;
+        case 16: F<16>::run(std::forward<Args>(args)...); return true;
         default: return false;
     }
 }
@@ -812,30 +846,30 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     a.beta_l = L.situ_beta_l;
 
     const int64_t gy = (grid_groups > 0 && grid_groups <= cap_groups) ? grid_groups : cap_groups;
-    const bool use_tc = !keep_h && tc_allowed() && el.K[0] == el.K[1] &&
+    const bool use_tc = !keep_h && tc_allowed() && el.K2[0] == el.K2[1] &&
                         cap_groups >= 1 && cap_entries >= 2048 && gy == cap_groups && cap_groups <= 65535;
     if (use_tc) {
         const unsigned gx = (unsigned) std::min<int64_t>(std::max<int64_t>((cap_entries / cap_groups + tc::BM - 1) / tc::BM, 4), 16);
         __half* h16 = (__half*) scratch;
         const dim3 ggu(gx, (unsigned) (L.n_ff / kCols), (unsigned) cap_groups);
         const dim3 gd(gx, (unsigned) (L.n_embd / kCols), (unsigned) cap_groups);
-        if (!dispatch_k<RunTcGu>(el.K[0], a, ggu, h16, s) ||
-            !dispatch_k<RunTcDown>(el.K[2], a, gd, h16, s)) {
-            std::fprintf(stderr, "exl3_expert_grouped: unsupported K %d/%d/%d\n", el.K[0], el.K[1], el.K[2]);
+        if (!dispatch_k2<RunTcGu>(el.K2[0], a, ggu, h16, s) ||
+            !dispatch_k2<RunTcDown>(el.K2[2], a, gd, h16, s)) {
+            std::fprintf(stderr, "exl3_expert_grouped: unsupported K2 %d/%d/%d\n", el.K2[0], el.K2[1], el.K2[2]);
             std::exit(1);
         }
         check_cuda("tc");
         return;
     }
 
-    if (el.K[0] == el.K[1]) {
-        if (!dispatch_k<RunGu>(el.K[0], a, gy, s)) {
-            std::fprintf(stderr, "exl3_expert_grouped: unsupported gate/up K %d\n", el.K[0]);
+    if (el.K2[0] == el.K2[1]) {
+        if (!dispatch_k2<RunGu>(el.K2[0], a, gy, s)) {
+            std::fprintf(stderr, "exl3_expert_grouped: unsupported gate/up K2 %d\n", el.K2[0]);
             std::exit(1);
         }
     } else {
-        if (!dispatch_k<RunGuOne>(el.K[0], a, gy, 0, s) || !dispatch_k<RunGuOne>(el.K[1], a, gy, 1, s)) {
-            std::fprintf(stderr, "exl3_expert_grouped: unsupported gate/up K %d/%d\n", el.K[0], el.K[1]);
+        if (!dispatch_k2<RunGuOne>(el.K2[0], a, gy, 0, s) || !dispatch_k2<RunGuOne>(el.K2[1], a, gy, 1, s)) {
+            std::fprintf(stderr, "exl3_expert_grouped: unsupported gate/up K2 %d/%d\n", el.K2[0], el.K2[1]);
             std::exit(1);
         }
     }
@@ -843,8 +877,8 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     const unsigned sw_grid = (unsigned) std::min<int64_t>((nh + 255) / 256, 65535);
     grouped_swiglu_kernel<<<sw_grid, 256, 0, s>>>(a.gate, a.up, grp_start, n_groups, a.n_ff, a.h,
                                                   a.lim, a.act, a.beta, a.beta_l);
-    if (!dispatch_k<RunDown>(el.K[2], a, gy, s)) {
-        std::fprintf(stderr, "exl3_expert_grouped: unsupported down K %d\n", el.K[2]);
+    if (!dispatch_k2<RunDown>(el.K2[2], a, gy, s)) {
+        std::fprintf(stderr, "exl3_expert_grouped: unsupported down K2 %d\n", el.K2[2]);
         std::exit(1);
     }
     check_cuda("gemv");

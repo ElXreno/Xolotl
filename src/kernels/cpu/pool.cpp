@@ -1267,7 +1267,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
                 const uint8_t* blob = mjobs_[e].blob;
                 const ec::Exl3Part mp{(const uint32_t*) (blob + el.trellis[r]), (const uint16_t*) (blob + el.suh[r]),
-                                      (const uint16_t*) (blob + el.svh[r]), (int) fd.n_embd, (int) fd.n_ff, el.K[r]};
+                                      (const uint16_t*) (blob + el.svh[r]), (int) fd.n_embd, (int) fd.n_ff, el.K[r], el.K2[r]};
                 Exl3Buf& eb = exl3_buf_[(size_t) slot];
                 if (r == 0) eb.xsum_g[t] = ec::exl3_cpu_prepare(mp, (const float*) mjobs_[e].nact[t], eb.xh_g[t]);
                 else eb.xsum_u[t] = ec::exl3_cpu_prepare(mp, (const float*) mjobs_[e].nact[t], eb.xh_u[t]);
@@ -1289,7 +1289,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
                 const uint8_t* blob = mjobs_[e].blob;
                 const ec::Exl3Part mp{(const uint32_t*) (blob + el.trellis[r]), (const uint16_t*) (blob + el.suh[r]),
-                                      (const uint16_t*) (blob + el.svh[r]), (int) fd.n_embd, (int) fd.n_ff, el.K[r]};
+                                      (const uint16_t*) (blob + el.svh[r]), (int) fd.n_embd, (int) fd.n_ff, el.K[r], el.K2[r]};
                 Exl3Buf& eb = exl3_buf_[(size_t) slot];
                 const int nt = mjobs_[e].nt;
                 const int span_cols = (t1 - t0) * 16;
@@ -1326,9 +1326,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
             const uint8_t* blob = mjobs_[e].blob;
             const ec::Exl3Part gp{(const uint32_t*) (blob + el.trellis[0]), (const uint16_t*) (blob + el.suh[0]),
-                                  (const uint16_t*) (blob + el.svh[0]), (int) fd.n_embd, (int) fd.n_ff, el.K[0]};
+                                  (const uint16_t*) (blob + el.svh[0]), (int) fd.n_embd, (int) fd.n_ff, el.K[0], el.K2[0]};
             const ec::Exl3Part up{(const uint32_t*) (blob + el.trellis[1]), (const uint16_t*) (blob + el.suh[1]),
-                                  (const uint16_t*) (blob + el.svh[1]), (int) fd.n_embd, (int) fd.n_ff, el.K[1]};
+                                  (const uint16_t*) (blob + el.svh[1]), (int) fd.n_embd, (int) fd.n_ff, el.K[1], el.K2[1]};
             Exl3Buf& eb = exl3_buf_[(size_t) slot];
             SplitBufMulti& sb = split_multi_[(size_t) slot];
             alignas(64) float yg[128], yu[128];
@@ -1354,7 +1354,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
                 const uint8_t* blob = mjobs_[e].blob;
                 const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
-                                      (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2]};
+                                      (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2], el.K2[2]};
                 Exl3Buf& eb = exl3_buf_[(size_t) slot];
                 const int nt = mjobs_[e].nt;
                 const int span_cols = (t1 - t0) * 16;
@@ -1390,7 +1390,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
             const uint8_t* blob = mjobs_[e].blob;
             const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
-                                  (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2]};
+                                  (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2], el.K2[2]};
             Exl3Buf& eb = exl3_buf_[(size_t) slot];
             for (int t = 0; t < mjobs_[e].nt; ++t) {
                 float* dst = mjobs_[e].out[t] + c0;
@@ -1623,9 +1623,9 @@ void ExpertPool::exl3_run_gu(const NativeFmt& f, ExpertJobMulti* jobs, int nb, c
             const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
             const uint8_t* blob = jobs[e].blob;
             const ec::Exl3Part gp{(const uint32_t*) (blob + el.trellis[0]), (const uint16_t*) (blob + el.suh[0]),
-                                  (const uint16_t*) (blob + el.svh[0]), (int) fd.n_embd, (int) fd.n_ff, el.K[0]};
+                                  (const uint16_t*) (blob + el.svh[0]), (int) fd.n_embd, (int) fd.n_ff, el.K[0], el.K2[0]};
             const ec::Exl3Part up{(const uint32_t*) (blob + el.trellis[1]), (const uint16_t*) (blob + el.suh[1]),
-                                  (const uint16_t*) (blob + el.svh[1]), (int) fd.n_embd, (int) fd.n_ff, el.K[1]};
+                                  (const uint16_t*) (blob + el.svh[1]), (int) fd.n_embd, (int) fd.n_ff, el.K[1], el.K2[1]};
             Exl3Buf& eb = exl3_buf_[(size_t) slot];
             for (int t = 0; t < jobs[e].nt; ++t) {
                 eb.xsum_g[t] = ec::exl3_cpu_prepare(gp, (const float*) jobs[e].nact[t], eb.xh_g[t]);
@@ -1647,7 +1647,7 @@ void ExpertPool::exl3_run_gu(const NativeFmt& f, ExpertJobMulti* jobs, int nb, c
         const Exl3ExpertLayout el = exl3_expert_layout(fd.gu_type, up_ty, fd.d_type, fd.n_embd, fd.n_ff);
         const uint8_t* blob = jobs[e].blob;
         const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
-                              (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2]};
+                              (const uint16_t*) (blob + el.svh[2]), (int) fd.n_ff, (int) fd.n_embd, el.K[2], el.K2[2]};
         for (int t = 0; t < jobs[e].nt; ++t) {
             if (jobs[e].lora_a) {
                 const float* hh = sb.ff[t];

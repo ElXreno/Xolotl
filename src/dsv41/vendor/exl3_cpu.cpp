@@ -1294,6 +1294,67 @@ bool band_avx2_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int 
         default: return false;
     }
 }
+template <int K2>
+EXL3_AVX2 void rows_avx2_half_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                                float* const* out) {
+    constexpr int W = 4 * K2, NR = (W + 7) / 8;
+    static const HalfTab T = make_halftab(K2);
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const __m256i mult = _mm256_set1_epi32((int) kMul1), ones8 = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    const __m256i tail = _mm256_setr_epi32(-1, -1, -1, -1, (W % 8) > 4 ? -1 : 0, (W % 8) > 5 ? -1 : 0, (W % 8) > 6 ? -1 : 0, 0);
+    for (int i = 0; i < n; ++i)
+        for (int c = t0 * 16; c < t1 * 16; ++c) out[i][c] = 0.0f;
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        for (int t = t0; t < t1; ++t) {
+            const uint32_t* w = row + (size_t) t * W;
+            __m256i P[NR];
+            for (int j = 0; j < NR; ++j)
+                P[j] = (j + 1) * 8 <= W ? _mm256_loadu_si256((const __m256i*) (w + 8 * j))
+                                        : _mm256_maskload_epi32((const int*) (w + 8 * j), tail);
+            __m256 a0[kExl3CpuMaxN], a1[kExl3CpuMaxN];
+            for (int i = 0; i < n; ++i) {
+                a0[i] = _mm256_loadu_ps(out[i] + t * 16);
+                a1[i] = _mm256_loadu_ps(out[i] + t * 16 + 8);
+            }
+            for (int r = 0; r < 16; ++r) {
+                for (int h = 0; h < 2; ++h) {
+                    const __m256i wa = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i0[r][h]), T.m0[r][h]);
+                    const __m256i wb = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i1[r][h]), T.m1[r][h]);
+                    const __m256i st = _mm256_and_si256(
+                        _mm256_or_si256(_mm256_srlv_epi32(wb, _mm256_load_si256((const __m256i*) T.sr[r][h])),
+                                        _mm256_sllv_epi32(wa, _mm256_load_si256((const __m256i*) T.sl[r][h]))),
+                        low16);
+                    const __m256 bsf = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, mult), ones8), ones16));
+                    for (int i = 0; i < n; ++i) {
+                        const __m256 xv = _mm256_broadcast_ss(xh[i] + ks * 16 + r);
+                        if (h == 0) a0[i] = _mm256_fmadd_ps(bsf, xv, a0[i]);
+                        else a1[i] = _mm256_fmadd_ps(bsf, xv, a1[i]);
+                    }
+                }
+            }
+            for (int i = 0; i < n; ++i) {
+                _mm256_storeu_ps(out[i] + t * 16, a0[i]);
+                _mm256_storeu_ps(out[i] + t * 16 + 8, a1[i]);
+            }
+        }
+    }
+}
+bool rows_avx2_half_k2_n(const Exl3Part& m, int K2, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                         float* const* out) {
+    switch (K2) {
+        case 3: rows_avx2_half_n<3>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        case 5: rows_avx2_half_n<5>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        case 7: rows_avx2_half_n<7>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        case 9: rows_avx2_half_n<9>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        case 11: rows_avx2_half_n<11>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        case 13: rows_avx2_half_n<13>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        case 15: rows_avx2_half_n<15>(m, xh, n, ks0, ks1, t0, t1, out); return true;
+        default: return false;
+    }
+}
 EXL3_AVX2 void band_out_avx2(const float* acc, float ki, float kz, const uint16_t* svh, float* y) {
     const __m256 vk = _mm256_set1_ps(ki), vz = _mm256_set1_ps(kz);
     for (int i = 0; i < 128; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(_mm256_loadu_ps(acc + i), vk, vz));
@@ -1518,6 +1579,10 @@ void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0
 
 void band_acc_n_tier(int tier, const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                      float* const* acc) {
+    if (m.K2 > 0 && (m.K2 & 1)) {
+        for (int i = 0; i < n; ++i) band_acc_tier(tier, m, xh[i], c0, ks0, ks1, acc[i]);
+        return;
+    }
     const int tc0 = c0 / 16;
     for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
         const int c = std::min(kExl3CpuMaxN, n - i0);
@@ -1585,6 +1650,37 @@ void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, 
                               float* const* acc) {
     const int tier = exl3_cpu_tier();
     const int t0 = c0 / 16, t1 = c1 / 16;
+    if (m.K2 > 0 && (m.K2 & 1)) {
+        for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
+            const int c = std::min(kExl3CpuMaxN, n - i0);
+#if defined(EXL3_X86)
+            static const bool gen = std::getenv("STRATA_EXL3_CPU_GENERIC") && std::getenv("STRATA_EXL3_CPU_GENERIC")[0] == '1';
+            if (tier >= 1 && !gen && rows_avx2_half_k2_n(m, m.K2, xh + i0, c, ks0, ks1, t0, t1, acc + i0)) continue;
+#endif
+            const GenTab& T = gentab(m.K2);
+            const int W = 4 * m.K2, ld = m.n / 16;
+            for (int i = 0; i < c; ++i)
+                for (int col = c0; col < c1; ++col) acc[i0 + i][col] = 0.0f;
+            for (int ks = ks0; ks < ks1; ++ks)
+                for (int t = t0; t < t1; ++t) {
+                    const uint32_t* w = m.trellis + ((size_t) ks * ld + t) * W;
+                    for (int r = 0; r < 16; ++r) {
+                        const int32_t* i0p = T.i0 + r * 16;
+                        const int32_t* i1p = T.i1 + r * 16;
+                        const int32_t* srp = T.sr + r * 16;
+                        for (int col = 0; col < 16; ++col) {
+                            const uint64_t a = w[i0p[col]], b = w[i1p[col]];
+                            const uint32_t st = (uint32_t) (((a << 32) | b) >> srp[col]) & 0xffffu;
+                            const uint32_t x = st * kMul1;
+                            const float sb = (float) ((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24));
+                            for (int i = 0; i < c; ++i)
+                                acc[i0 + i][t * 16 + col] += sb * xh[i0 + i][ks * 16 + r];
+                        }
+                    }
+                }
+        }
+        return;
+    }
     for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
         const int c = std::min(kExl3CpuMaxN, n - i0);
         switch (m.K) {

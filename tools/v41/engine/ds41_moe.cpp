@@ -12403,13 +12403,18 @@ bool Ds41Exl3Blobs::open(std::string& err) {
     std::map<std::pair<int, int>, int> cid;
     for (size_t i = 0; i < total; ++i) {
         const auto& e = tab[i];
-        if (e.k_gate != e.k_up || e.k_gate < 1 || e.k_gate > 8 || e.k_down < 1 || e.k_down > 8) {
+        const bool is_k2 = (e.flags & strata::kernels::kExl3PackFlagK2) != 0;
+        const int k2_g = is_k2 ? (int) e.k_gate : 2 * (int) e.k_gate;
+        const int k2_u = is_k2 ? (int) e.k_up : 2 * (int) e.k_up;
+        const int k2_d = is_k2 ? (int) e.k_down : 2 * (int) e.k_down;
+        auto ok_k2 = [](int k2) { return k2 >= 2 && k2 <= 16 && ((k2 & 1) == 0 || k2 == 5); };
+        if (k2_g != k2_u || !ok_k2(k2_g) || !ok_k2(k2_d)) {
             ds41_sys::close(f);
             err = "Ds41Exl3Blobs: unsupported K at expert " + std::to_string(i);
             return false;
         }
-        const int gt = strata::kernels::exl3_type_for_bits(e.k_gate);
-        const int dt = strata::kernels::exl3_type_for_bits(e.k_down);
+        const int gt = strata::kernels::exl3_type_for_k2(k2_g);
+        const int dt = strata::kernels::exl3_type_for_k2(k2_d);
         const auto el = strata::kernels::exl3_expert_layout(gt, gt, dt, hdr.n_embd, hdr.n_ff);
         if (e.bytes != el.bytes || (e.off & 4095u) != 0 ||
             e.off + (((uint64_t) e.bytes + 4095u) & ~4095ull) > (uint64_t) st.st_size) {

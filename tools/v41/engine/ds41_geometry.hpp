@@ -57,6 +57,9 @@ struct Ds41Geometry {
     double swiglu_limit = 0;
     std::vector<int64_t> ratio;                      ///< [n_layer] 0 / 2 / 1
     std::vector<int64_t> kv_sources, index_sources;
+    /// deepseek41.attention.output_fp8 (optional, 0 = absent): model.py 1214+ FP8-rounds the attention output o
+    /// (act_quant, 32-block, ue8m0) before the grouped wo_a einsum; 1017 does not.  Applied with act_quant only.
+    bool attn_o_fp8 = false;
     // Engram
     std::vector<int64_t> engram_layers, engram_rows; ///< layer ids, table rows per layer
     int64_t engram_heads = 0, engram_dim = 0, engram_ngram = 0, engram_pad = 0, engram_cvocab = 0;
@@ -486,6 +489,7 @@ inline std::string ds41_read_geometry(const GgufModel & model, Ds41Geometry & G)
     const GgufFile & g = model.meta();
     const MetaValue * arch = g.get("general.architecture");
     if (!arch || arch->s != "deepseek41") return "not a deepseek41 GGUF";
+    if (const MetaValue * of = g.get("deepseek41.attention.output_fp8"); of && of->is_num()) G.attn_o_fp8 = of->num() != 0;
     if (ds41_is_llamacpp_gguf(model)) {
         const std::string e = ds41_read_geometry_llamacpp(model, G);
         return e.empty() ? ds41_check_geometry(G) : e;
@@ -579,6 +583,7 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
     // a dense matrix the graphs multiply as it is: Q8_0, or the Q6_K / Q5_K that Unsloth's Dynamic V3.1 GGUFs
     // (UD-IQ2_XXS) keep for the head and 13 layers (v41_from_llamacpp.py copies them as they are)
     const uint32_t QK = ~1u;
+    const uint32_t QK_OR_F16 = ~2u;
     // the llama.cpp convention (ISTA-DASLab's GGUFs): the same tensors and shapes, but dense types of the quantizer's
     // choice (Q5_K / Q8_0 / BF16 / F32 - the loader converts what the graph needs), attn_output_a stored 3-D, the
     // Engram projections under llama.cpp's names, no vision router bias, and the Engram hash arrays as tensors
@@ -636,7 +641,7 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
                 add(b + (lc ? "engram_k.weight" : "engram_k_norm.weight"), { D, HC }, ty::F32);
             }
             add(b + (lc && !up ? "engram_wkv.weight" : "engram_kv.weight"),
-                { (uint64_t) ((G.engram_ngram - 1) * G.engram_heads * G.engram_dim), (HC + 1) * D }, ty::F16);
+                { (uint64_t) ((G.engram_ngram - 1) * G.engram_heads * G.engram_dim), (HC + 1) * D }, QK_OR_F16);
         }
         // routed experts: uniform role tensors or per-type tensors + the I32 maps
         Ds41ExpertMap & X = G.experts[(size_t) l];
@@ -719,7 +724,9 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
         }
         if (st.second == QK && t->type != ty::Q8_0 && t->type != ty::Q6_K && t->type != ty::Q5_K)
             return n + ": type " + std::string(ggml_type_name(t->type)) + " expected q8_0 / q6_K / q5_K";
-        if (st.second != ANY && st.second != QK && t->type != st.second)
+        if (st.second == QK_OR_F16 && t->type != ty::F16 && t->type != ty::Q8_0 && t->type != ty::Q6_K && t->type != ty::Q5_K)
+            return n + ": type " + std::string(ggml_type_name(t->type)) + " expected f16 / q8_0 / q6_K / q5_K";
+        if (st.second != ANY && st.second != QK && st.second != QK_OR_F16 && t->type != st.second)
             return n + ": type " + std::string(ggml_type_name(t->type)) + " expected " + ggml_type_name(st.second);
         if (n != "per_layer_token_embd.weight" && !m.in_bounds(*t, s)) return n + ": out of bounds";
     }

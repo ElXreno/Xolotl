@@ -50,9 +50,14 @@ double decode_mul1_ref(uint32_t state) {
     return (1024.0 + (double) bs) * inv + bias;
 }
 
-uint32_t read_state_ref(const uint32_t* w, int K, int p) {
-    const int nbits = 256 * K;
-    const int b1 = ((p + 1) * K) % nbits;
+uint32_t read_state_ref_k2(const uint32_t* w, int K2, int p) {
+    const int ka = K2 / 2;
+    int acc = 0, b1 = 0;
+    for (int q = 0; q < 256; ++q) {
+        acc += (K2 & 1) ? ka + (int) ((0xAAAAu >> (q & 15)) & 1u) : ka;
+        if (q == p) b1 = acc;
+    }
+    const int nbits = acc;
     uint32_t state = 0;
     for (int i = 0; i < 16; ++i) {
         int bit_pos = (b1 - 16 + i) % nbits;
@@ -65,7 +70,7 @@ uint32_t read_state_ref(const uint32_t* w, int K, int p) {
 }
 
 void matvec_exl3_ref(const uint8_t* blob, size_t tr_off, size_t suh_off, size_t svh_off,
-                     int k, int n, int K, const float* x, double* y) {
+                     int k, int n, int K2, const float* x, double* y) {
     const uint32_t* tr = (const uint32_t*) (blob + tr_off);
     const uint16_t* suh = (const uint16_t*) (blob + suh_off);
     const uint16_t* svh = (const uint16_t*) (blob + svh_off);
@@ -74,7 +79,7 @@ void matvec_exl3_ref(const uint8_t* blob, size_t tr_off, size_t suh_off, size_t 
     for (int b = 0; b < k; b += 128) had128_ref(xh.data() + b);
     std::vector<double> yh((size_t) n, 0.0);
     const int ld = n / 16;
-    const int nw = 8 * K;
+    const int nw = 4 * K2;
     for (int kr = 0; kr < k / 16; ++kr) {
         for (int nc = 0; nc < ld; ++nc) {
             const uint32_t* tile = tr + ((size_t) kr * (size_t) ld + (size_t) nc) * (size_t) nw;
@@ -82,7 +87,7 @@ void matvec_exl3_ref(const uint8_t* blob, size_t tr_off, size_t suh_off, size_t 
                 const int lane = p >> 3, j = p & 7;
                 const int r = (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
                 const int c = (lane >> 2) + 8 * (j >> 2);
-                const double w = decode_mul1_ref(read_state_ref(tile, K, p));
+                const double w = decode_mul1_ref(read_state_ref_k2(tile, K2, p));
                 yh[(size_t) (nc * 16 + c)] += xh[(size_t) (kr * 16 + r)] * w;
             }
         }
@@ -94,29 +99,29 @@ void matvec_exl3_ref(const uint8_t* blob, size_t tr_off, size_t suh_off, size_t 
 void expert_ref(const Exl3ExpertLayout& el, const uint8_t* blob, int n_embd, int n_ff,
                 float lim, const float* x, std::vector<float>& out) {
     std::vector<double> g((size_t) n_ff), u((size_t) n_ff), y((size_t) n_embd);
-    matvec_exl3_ref(blob, el.trellis[0], el.suh[0], el.svh[0], n_embd, n_ff, el.K[0], x, g.data());
-    matvec_exl3_ref(blob, el.trellis[1], el.suh[1], el.svh[1], n_embd, n_ff, el.K[1], x, u.data());
+    matvec_exl3_ref(blob, el.trellis[0], el.suh[0], el.svh[0], n_embd, n_ff, el.K2[0], x, g.data());
+    matvec_exl3_ref(blob, el.trellis[1], el.suh[1], el.svh[1], n_embd, n_ff, el.K2[1], x, u.data());
     std::vector<float> h((size_t) n_ff);
     for (int i = 0; i < n_ff; ++i) {
         double gv = std::min(g[(size_t) i], (double) lim);
         double uv = std::min(std::max(u[(size_t) i], -(double) lim), (double) lim);
         h[(size_t) i] = (float) ((gv / (1.0 + std::exp(-gv))) * uv);
     }
-    matvec_exl3_ref(blob, el.trellis[2], el.suh[2], el.svh[2], n_ff, n_embd, el.K[2], h.data(), y.data());
+    matvec_exl3_ref(blob, el.trellis[2], el.suh[2], el.svh[2], n_ff, n_embd, el.K2[2], h.data(), y.data());
     out.resize((size_t) n_embd);
     for (int i = 0; i < n_embd; ++i) out[(size_t) i] = (float) y[(size_t) i];
 }
 
-std::vector<uint8_t> make_random_blob(int K_g, int K_u, int K_d, int n_embd, int n_ff, uint32_t seed) {
+std::vector<uint8_t> make_random_blob_k2(int k2_g, int k2_u, int k2_d, int n_embd, int n_ff, uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
-    const auto el = exl3_expert_layout(exl3_type_for_bits(K_g), exl3_type_for_bits(K_u),
-                                       exl3_type_for_bits(K_d), n_embd, n_ff);
+    const auto el = exl3_expert_layout(exl3_type_for_k2(k2_g), exl3_type_for_k2(k2_u),
+                                       exl3_type_for_k2(k2_d), n_embd, n_ff);
     std::vector<uint8_t> blob(el.bytes, 0);
     const int ks[3] = {n_embd, n_embd, n_ff};
     const int ns[3] = {n_ff, n_ff, n_embd};
     for (int r = 0; r < 3; ++r) {
-        const size_t tb = exl3_trellis_bytes(ks[r], ns[r], el.K[r]);
+        const size_t tb = exl3_trellis_bytes_k2(ks[r], ns[r], el.K2[r]);
         uint32_t* tr = (uint32_t*) (blob.data() + el.trellis[r]);
         for (size_t i = 0; i < tb / 4; ++i) tr[i] = rng();
         uint16_t* suh = (uint16_t*) (blob.data() + el.suh[r]);
@@ -125,6 +130,10 @@ std::vector<uint8_t> make_random_blob(int K_g, int K_u, int K_d, int n_embd, int
         for (int i = 0; i < ns[r]; ++i) svh[i] = f16_from_f32(dist(rng));
     }
     return blob;
+}
+
+std::vector<uint8_t> make_random_blob(int K_g, int K_u, int K_d, int n_embd, int n_ff, uint32_t seed) {
+    return make_random_blob_k2(2 * K_g, 2 * K_u, 2 * K_d, n_embd, n_ff, seed);
 }
 
 double rel_err(const std::vector<float>& a, const std::vector<float>& b) {
@@ -137,9 +146,9 @@ double rel_err(const std::vector<float>& a, const std::vector<float>& b) {
     return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
 }
 
-void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim, int n_tok,
-                     bool test_ref, bool test_tc, bool test_graph) {
-    const int tg = exl3_type_for_bits(K_g), tu = exl3_type_for_bits(K_u), td = exl3_type_for_bits(K_d);
+void run_parity_case_k2(int k2_g, int k2_u, int k2_d, int n_embd, int n_ff, float lim, int n_tok,
+                        bool test_ref, bool test_tc, bool test_graph) {
+    const int tg = exl3_type_for_k2(k2_g), tu = exl3_type_for_k2(k2_u), td = exl3_type_for_k2(k2_d);
     if (!native_expert_supported3(tg, tu, td, n_embd, n_ff)) {
         std::fprintf(stderr, "FAIL: native_expert_supported3(%d,%d,%d) false\n", tg, tu, td);
         std::exit(1);
@@ -160,9 +169,9 @@ void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim,
 
     const int n_exp = 2;
     std::vector<std::vector<uint8_t>> blobs(n_exp);
-    for (int e = 0; e < n_exp; ++e) blobs[e] = make_random_blob(K_g, K_u, K_d, n_embd, n_ff, 1000u + e * 37u + K_g);
+    for (int e = 0; e < n_exp; ++e) blobs[e] = make_random_blob_k2(k2_g, k2_u, k2_d, n_embd, n_ff, 1000u + e * 37u + k2_g);
 
-    std::mt19937 rng(42u + K_g);
+    std::mt19937 rng(42u + k2_g);
     std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
     std::vector<float> x((size_t) n_tok * (size_t) n_embd);
     for (float& v : x) v = xdist(rng);
@@ -202,8 +211,8 @@ void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim,
                 expert_ref(el, blobs[e].data(), n_embd, n_ff, lim, x.data() + (size_t) t * n_embd, ref);
                 const double re = rel_err(cpu_out[(size_t) (e * n_tok + t)], ref);
                 if (re > 5e-4) {
-                    std::fprintf(stderr, "FAIL: CPU vs FP64 ref K=%d/%d/%d e=%d t=%d rel=%.3e\n",
-                                 K_g, K_u, K_d, e, t, re);
+                    std::fprintf(stderr, "FAIL: CPU vs FP64 ref k2=%d/%d/%d e=%d t=%d rel=%.3e\n",
+                                 k2_g, k2_u, k2_d, e, t, re);
                     std::exit(1);
                 }
             }
@@ -227,7 +236,7 @@ void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim,
             for (int t = 0; t < std::min(n_tok, kcpu::MAXT); ++t) {
                 const double re = rel_err(pout[(size_t) (e * n_tok + t)], cpu_out[(size_t) (e * n_tok + t)]);
                 if (re > 1e-6) {
-                    std::fprintf(stderr, "FAIL: ExpertPool vs CPU K=%d/%d/%d rel=%.3e\n", K_g, K_u, K_d, re);
+                    std::fprintf(stderr, "FAIL: ExpertPool vs CPU k2=%d/%d/%d rel=%.3e\n", k2_g, k2_u, k2_d, re);
                     std::exit(1);
                 }
             }
@@ -314,8 +323,8 @@ void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim,
             }
         }
         const double tol = test_tc ? 2e-3 : 1e-3;
-        std::printf("  PASS %-16s K=%d/%d/%d %dx%d T=%d lim=%.1f max_rel_vs_cpu=%.3e\n",
-                    tag, K_g, K_u, K_d, n_embd, n_ff, n_tok, lim, max_re);
+        std::printf("  PASS %-16s k2=%d/%d/%d %dx%d T=%d lim=%.1f max_rel_vs_cpu=%.3e\n",
+                    tag, k2_g, k2_u, k2_d, n_embd, n_ff, n_tok, lim, max_re);
         if (max_re > tol) {
             std::fprintf(stderr, "FAIL: %s max_rel=%.3e > %.3e\n", tag, max_re, tol);
             std::exit(1);
@@ -332,10 +341,15 @@ void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim,
                     (void*) d_x, (void*) d_out, d_scratch}) cudaFree(p);
 }
 
+void run_parity_case(int K_g, int K_u, int K_d, int n_embd, int n_ff, float lim, int n_tok,
+                     bool test_ref, bool test_tc, bool test_graph) {
+    run_parity_case_k2(2 * K_g, 2 * K_u, 2 * K_d, n_embd, n_ff, lim, n_tok, test_ref, test_tc, test_graph);
+}
+
 void test_pack_roundtrip() {
-    const std::string path = "/mnt/scratch/claude-code/nixos-config/2026-12-11-exl3-ds41-4630/test_roundtrip.exl3e";
-    const int64_t NL = 2, NE = 2, D = 256, FF = 256;
-    const int ks[2] = {3, 2};
+    const std::string path = "/mnt/scratch/claude-code/nixos-config/2026-12-14-dsv41-1214-dspark-3663/test_roundtrip.exl3e";
+    const int64_t NL = 3, NE = 2, D = 256, FF = 256;
+    const int k2s[3] = {6, 5, 4};
     std::vector<std::vector<uint8_t>> blobs(NL * NE);
     std::vector<Exl3PackEntry> tab(NL * NE);
     Exl3PackHeader hdr{};
@@ -355,10 +369,15 @@ void test_pack_roundtrip() {
     for (int64_t l = 0; l < NL; ++l) {
         for (int64_t e = 0; e < NE; ++e) {
             const size_t i = (size_t) (l * NE + e);
-            blobs[i] = make_random_blob(ks[l], ks[l], ks[l], (int) D, (int) FF, 700u + (uint32_t) i);
+            blobs[i] = make_random_blob_k2(k2s[l], k2s[l], k2s[l], (int) D, (int) FF, 700u + (uint32_t) i);
             tab[i].off = cur;
             tab[i].bytes = (uint32_t) blobs[i].size();
-            tab[i].k_gate = tab[i].k_up = tab[i].k_down = (uint8_t) ks[l];
+            if (k2s[l] & 1) {
+                tab[i].flags = kExl3PackFlagK2;
+                tab[i].k_gate = tab[i].k_up = tab[i].k_down = (uint8_t) k2s[l];
+            } else {
+                tab[i].k_gate = tab[i].k_up = tab[i].k_down = (uint8_t) (k2s[l] / 2);
+            }
             cur += (blobs[i].size() + 4095u) & ~4095ull;
         }
     }
@@ -512,10 +531,15 @@ void bench_ds41(int K) {
 int main() {
     std::printf("=== EXL3 Grouped Parity & Bench ===\n");
     run_parity_case(2, 2, 2, 256, 256, 1.0f, 1, true, false, true);
+    run_parity_case_k2(5, 5, 5, 256, 256, 1.0f, 1, true, false, true);
+    run_parity_case_k2(5, 5, 5, 256, 256, 1.0f, 6, true, false, true);
+    run_parity_case_k2(5, 5, 5, 256, 256, 1.0f, 16, true, true, false);
     run_parity_case(3, 3, 3, 256, 256, 1.0f, 6, true, false, true);
     run_parity_case(2, 3, 2, 256, 256, 10.0f, 10, true, false, false);
     run_parity_case(3, 3, 3, 256, 256, 1.0f, 16, true, true, false);
     run_parity_case(2, 2, 2, 5120, 2304, 10.0f, 1, false, false, true);
+    run_parity_case_k2(5, 5, 5, 5120, 2304, 10.0f, 6, false, false, true);
+    run_parity_case_k2(5, 5, 5, 5120, 2304, 10.0f, 12, false, true, false);
     run_parity_case(3, 3, 3, 5120, 2304, 10.0f, 6, false, false, true);
     run_parity_case(3, 3, 3, 5120, 2304, 10.0f, 12, false, true, false);
     test_pack_roundtrip();

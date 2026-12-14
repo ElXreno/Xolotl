@@ -267,7 +267,7 @@ func main() {
 			j.layer = l
 			j.expert = e
 			j.dstOff = curOff
-			var ksBit [3]uint8
+			var k2Bit [3]uint8
 			var blobOff int64
 			for r := 0; r < 3; r++ {
 				prefix := fmt.Sprintf("layers.%d.ffn.experts.%d.%s.", l, e, parts[r])
@@ -284,16 +284,16 @@ func main() {
 				siTr := shards[idx.WeightMap[trKey]]
 				tr, ok := siTr.tensors[trKey]
 				if !ok || tr.Dtype != "I16" || len(tr.Shape) != 3 ||
-					tr.Shape[0] != ks[r]/16 || tr.Shape[1] != ns[r]/16 || tr.Shape[2]%16 != 0 {
+					tr.Shape[0] != ks[r]/16 || tr.Shape[1] != ns[r]/16 || tr.Shape[2]%8 != 0 {
 					fmt.Fprintf(os.Stderr, "bad trellis tensor %s: %+v\n", trKey, tr)
 					os.Exit(1)
 				}
-				K := tr.Shape[2] / 16
-				if K < 1 || K > 8 {
-					fmt.Fprintf(os.Stderr, "unsupported K=%d at %s\n", K, trKey)
+				k2 := tr.Shape[2] / 8
+				if k2 < 2 || k2 > 16 || ((k2&1) != 0 && k2 != 5) {
+					fmt.Fprintf(os.Stderr, "unsupported k2=%d at %s\n", k2, trKey)
 					os.Exit(1)
 				}
-				trBytes := (ks[r] / 16) * (ns[r] / 16) * 32 * K
+				trBytes := (ks[r] / 16) * (ns[r] / 16) * 16 * k2
 				if tr.Offsets[1]-tr.Offsets[0] != trBytes {
 					fmt.Fprintf(os.Stderr, "trellis byte mismatch at %s\n", trKey)
 					os.Exit(1)
@@ -311,7 +311,7 @@ func main() {
 					os.Exit(1)
 				}
 
-				ksBit[r] = uint8(K)
+				k2Bit[r] = uint8(k2)
 				j.src[r][0] = tensorSpan{fd: siTr.fd, off: siTr.dataStart + tr.Offsets[0], bytes: trBytes}
 				j.src[r][1] = tensorSpan{fd: siSuh.fd, off: siSuh.dataStart + suh.Offsets[0], bytes: ks[r] * 2}
 				j.src[r][2] = tensorSpan{fd: siSvh.fd, off: siSvh.dataStart + svh.Offsets[0], bytes: ns[r] * 2}
@@ -323,21 +323,29 @@ func main() {
 				j.dst[r][2] = blobOff
 				blobOff += align256(ns[r] * 2)
 			}
-			if ksBit[0] != ksBit[1] {
-				fmt.Fprintf(os.Stderr, "gate K %d != up K %d at L%d E%d\n", ksBit[0], ksBit[1], l, e)
+			if k2Bit[0] != k2Bit[1] {
+				fmt.Fprintf(os.Stderr, "gate k2 %d != up k2 %d at L%d E%d\n", k2Bit[0], k2Bit[1], l, e)
 				os.Exit(1)
 			}
 			j.blobBytes = blobOff
 			j.paddedBytes = align4096(blobOff)
+			hasOdd := ((k2Bit[0] | k2Bit[1] | k2Bit[2]) & 1) != 0
+			var eFlags uint8
+			ek0, ek1, ek2 := k2Bit[0]/2, k2Bit[1]/2, k2Bit[2]/2
+			if hasOdd {
+				eFlags = 1
+				ek0, ek1, ek2 = k2Bit[0], k2Bit[1], k2Bit[2]
+			}
 			entries[id] = packEntry{
 				Off:   uint64(curOff),
 				Bytes: uint32(blobOff),
-				KGate: ksBit[0],
-				KUp:   ksBit[1],
-				KDown: ksBit[2],
+				KGate: ek0,
+				KUp:   ek1,
+				KDown: ek2,
+				Flags: eFlags,
 			}
 			jobs[id] = j
-			classCount[ksBit]++
+			classCount[k2Bit]++
 			curOff += j.paddedBytes
 		}
 	}
@@ -345,7 +353,7 @@ func main() {
 	fmt.Printf("Validated %d experts across %d shards -> %.2f GiB packed\n",
 		total, len(shards), float64(curOff)/(1024*1024*1024))
 	for k, c := range classCount {
-		fmt.Printf("  class K=%d/%d/%d: %d experts\n", k[0], k[1], k[2], c)
+		fmt.Printf("  class bpw=%.1f/%.1f/%.1f: %d experts\n", float64(k[0])*0.5, float64(k[1])*0.5, float64(k[2])*0.5, c)
 	}
 
 	tmpPath := *outPath + ".tmp"

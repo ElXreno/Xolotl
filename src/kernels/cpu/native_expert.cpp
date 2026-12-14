@@ -574,9 +574,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         const int n_in = (int) f.n_embd, n_out = (int) f.n_ff;
         const Exl3ExpertLayout el = exl3_expert_layout(f.gu_type, f.up_type, f.d_type, f.n_embd, f.n_ff);
         const ec::Exl3Part gp{(const uint32_t*) (blob + el.trellis[0]), (const uint16_t*) (blob + el.suh[0]),
-                              (const uint16_t*) (blob + el.svh[0]), n_in, n_out, el.K[0]};
+                              (const uint16_t*) (blob + el.svh[0]), n_in, n_out, el.K[0], el.K2[0]};
         const ec::Exl3Part up{(const uint32_t*) (blob + el.trellis[1]), (const uint16_t*) (blob + el.suh[1]),
-                              (const uint16_t*) (blob + el.svh[1]), n_in, n_out, el.K[1]};
+                              (const uint16_t*) (blob + el.svh[1]), n_in, n_out, el.K[1], el.K2[1]};
         const int ks1 = n_in / 16;
         const int c_lo = (r0 / 128) * 128;
         const int c_hi = ((r1 + 127) / 128) * 128;
@@ -887,7 +887,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         const int n_in = (int) f.n_ff, n_out = (int) f.n_embd;
         const Exl3ExpertLayout el = exl3_expert_layout(f.gu_type, f.up_type, f.d_type, f.n_embd, f.n_ff);
         const ec::Exl3Part dp{(const uint32_t*) (blob + el.trellis[2]), (const uint16_t*) (blob + el.suh[2]),
-                              (const uint16_t*) (blob + el.svh[2]), n_in, n_out, el.K[2]};
+                              (const uint16_t*) (blob + el.svh[2]), n_in, n_out, el.K[2], el.K2[2]};
         const int ks1 = n_in / 16;
         const int c_lo = (r0 / 128) * 128;
         const int c_hi = ((r1 + 127) / 128) * 128;
