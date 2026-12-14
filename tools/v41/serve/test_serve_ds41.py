@@ -222,6 +222,34 @@ def t_image_prompt(svc):
             check("vision: rejects image-count mismatch", False)
         except ValueError:
             check("vision: rejects image-count mismatch", True)
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        svc.vision = SimpleNamespace(dir=Path(directory), encode_all=lambda srcs, cancel: [(paths[0], 3) for _ in srcs],
+                                     encode=lambda src: (paths[0], 3))
+        for label, req in (
+            ("user", {"model": "x", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png},
+                 "cache_control": {"type": "ephemeral"}},
+            ]}]}),
+            ("tool_result", {"model": "x", "messages": [
+                {"role": "user", "content": "read img.png"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"path": "img.png"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "Image"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
+                ], "cache_control": {"type": "ephemeral"}}]},
+            ]}),
+        ):
+            am, at, ak = D.F.anthropic_to_messages(req)
+            raw_ids = svc.encode_prompt(am, at, ak)
+            raw_snaps = list(svc.embeddings.snaps or [])
+            exp_ids, _, _ = svc.prepare(am, at, ak, max_new=20)
+            shifted_snaps = list(svc.embeddings.snaps or [])
+            svc.drop_embeddings()
+            check(f"vision + cache_control ({label}): expands and shifts snaps",
+                  exp_ids.count(image_id) == 3 and len(exp_ids) == len(raw_ids) + 2 and
+                  len(raw_snaps) == 1 and shifted_snaps == [raw_snaps[0] + 2],
+                  (raw_snaps, shifted_snaps))
         svc.vision = None
 
 

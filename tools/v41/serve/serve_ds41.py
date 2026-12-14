@@ -275,27 +275,36 @@ def _svc_init_note(self, *a, **k):
 S.Service.__init__ = _svc_init_note
 
 
-def _expand_images_ds41(self, ids, encoded, ends=None):
-    """One marker token per encoder row.  `ends` (a list, the request log): each picture's end position is appended."""
+def _marker_rows_ds41(self, ids, encoded):
     marker = self.tok.encode(E.IMAGE_PLACEHOLDER, parse_special=True)
     if len(marker) != 1:
         raise ValueError("the tokenizer must encode the image marker as one token")
-    out, k = [], 0
-    for token in ids:
+    rows, k = {}, 0
+    for j, token in enumerate(ids):
         if token == marker[0]:
             if k == len(encoded):
                 raise ValueError("the prompt and its images do not match")
-            out.extend([token] * encoded[k][1])
+            rows[j] = encoded[k][1]
             k += 1
+    if k != len(encoded):
+        raise ValueError("the prompt and its images do not match")
+    return rows
+
+
+def _expand_images_ds41(self, ids, encoded, ends=None):
+    rows = self._marker_rows(ids, encoded)
+    out = []
+    for j, token in enumerate(ids):
+        if j in rows:
+            out.extend([token] * rows[j])
             if ends is not None:
                 ends.append(len(out))
         else:
             out.append(token)
-    if k != len(encoded):
-        raise ValueError("the prompt and its images do not match")
     return out
 
 
+S.Service._marker_rows = _marker_rows_ds41
 S.Service.expand_image_tokens = _expand_images_ds41
 _Vision = S.Vision
 
