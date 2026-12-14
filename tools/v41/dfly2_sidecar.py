@@ -47,8 +47,7 @@ def gname(hf):
     return hf.removeprefix("model.")
 
 
-def plan(src):
-    """[(gguf name, kind, payload)] in write order.  kind: 'mx' (stacked experts), 'q8', 'f32'."""
+def plan(src, dense_only=False):
     wm = src.wm
     out = []
     for n in sorted(wm):
@@ -57,6 +56,8 @@ def plan(src):
         dt, shape, _, _ = src.info(n)
         kind = "q8" if len(shape) == 2 and shape[1] % 32 == 0 and shape[0] >= 32 and dt != "F32" else "f32"
         out.append((gname(n), kind, n))
+    if dense_only:
+        return out
     layers = sorted({int(n.split(".")[2]) for n in wm if n.startswith("model.layers.")})
     for l in layers:
         p = f"model.layers.{l}.ffn.experts."
@@ -94,7 +95,7 @@ def write(args):
     base = {}
     if args.draft_config and os.path.exists(args.draft_config):
         base = json.load(open(args.draft_config))
-    pl = plan(src)
+    pl = plan(src, dense_only=args.dense_only)
     w = gguf.GGUFWriter(args.out + ".tmp", "deepseek41-dfly2")
     w.add_name("DFly2 block drafter for DeepSeek-V4.1-Flash (AngelSpec dfly2-b6, Xolotl sidecar)")
     w.add_uint32("dfly2.block_size", int(dc["block_size"]))
@@ -117,7 +118,7 @@ def write(args):
     w.add_float32("dfly2.rope.beta_fast", float(r["beta_fast"]))
     w.add_float32("dfly2.rope.beta_slow", float(r["beta_slow"]))
     w.add_string("dfly2.config_json", json.dumps(dc))
-    w.add_string("dfly2.experts_type", "MXFP4 (lossless repack of the checkpoint FP4)")
+    w.add_string("dfly2.experts_type", "EXL3 sidecar" if args.dense_only else "MXFP4 (lossless repack of the checkpoint FP4)")
     total = 0
     for name, kind, pay in pl:
         shape, dt, nb, raw = tensor_info(src, kind, pay)
@@ -175,6 +176,7 @@ def main():
     ap.add_argument("--draft-config", default=os.path.expanduser(
         "~/.quetza-data/dfly2/src/AngelSpec/angelspec/config/dfly2_dsv41_flash_draft_config.json"))
     ap.add_argument("--out")
+    ap.add_argument("--dense-only", action="store_true")
     ap.add_argument("--verify")
     ap.add_argument("--sample", type=int, default=4)
     args = ap.parse_args()

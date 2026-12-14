@@ -56,6 +56,7 @@
 #if defined(DS41_HAVE_DSPARK)
 #include "ds41_dspark.hpp"
 #include "ds41_dfly2.hpp"
+#include "ds41_dfly2_tap.hpp"
 #include "ds41_window_policy.hpp"
 #endif
 
@@ -97,7 +98,7 @@ using namespace strata::v41;
 namespace {
 
 struct Args {
-    std::string model, exl3_experts, exl3_dspark, ids_csv, ids_file, rank, dump_logits, dump_last;
+    std::string model, exl3_experts, exl3_dspark, exl3_dfly2, ids_csv, ids_file, rank, dump_logits, dump_last;
     std::string pool_cores, host_core;
     std::vector<int> pool_cpu_ids;
     bool help = false;
@@ -299,6 +300,7 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "-m" || k == "--model") a.model = next();
         else if (k == "--exl3-experts") a.exl3_experts = next();
         else if (k == "--exl3-dspark") a.exl3_dspark = next();
+        else if (k == "--exl3-dfly2") a.exl3_dfly2 = next();
         else if (k == "--ids") a.ids_csv = next();
         else if (k == "--ids-file") a.ids_file = next();
         else if (k == "-n" || k == "--n-predict") a.n_predict = std::atoi(next().c_str());
@@ -1432,6 +1434,30 @@ int main(int argc, char ** argv) {
     std::vector<std::pair<int, int>> pv_score;
     double pv_ms[4] = {0, 0, 0, 0};   // pass_v split: dense (begin/attn_router/finish), tier, taps (read_state), logits
     long pv_n = 0, pv_tok = 0;
+    const char * dsp_path = a.serve ? std::getenv("STRATA_SERVE_DSPARK") : std::getenv("STRATA_DSPARK");
+    if (dsp_path && !*dsp_path) dsp_path = nullptr;
+    if (a.serve && dsp_path && (!defer_vram || S < 17)) {
+        std::fprintf(stderr, "serve: STRATA_SERVE_DSPARK needs the GPU layer-major prompt path - DSpark off\n");
+        dsp_path = nullptr;
+    }
+#if defined(DS41_HAVE_DSPARK)
+    std::unique_ptr<Ds41DSpark> dsp;
+    const char * dfly_path = a.serve ? std::getenv("STRATA_SERVE_DFLY2") : std::getenv("STRATA_DFLY2");
+    if (dfly_path && !*dfly_path) dfly_path = nullptr;
+    if (dfly_path && dsp_path) { std::fprintf(stderr, "ds41_generate: STRATA_DFLY2 and STRATA_DSPARK are exclusive\n"); return 2; }
+    if (a.serve && dfly_path && (!defer_vram || S < 17 || pipe.enabled())) {
+        std::fprintf(stderr, "serve: STRATA_SERVE_DFLY2 needs one GPU stage and the layer-major prompt path - DFly2 off\n");
+        dfly_path = nullptr;
+    }
+    std::unique_ptr<Ds41DFly2> dfly;
+#else
+    const char * dfly_path = nullptr;
+#endif
+    if (!a.loop_adapter.empty() && dfly_path) {
+        std::fprintf(stderr, "loop: --loop-adapter - DFly2 speculative decoding off\n");
+        dfly_path = nullptr;
+    }
+    if (!a.loop_adapter.empty() && dsp_path) std::fprintf(stderr, "loop: --loop-adapter with DSpark (looped verify passes)\n");
     auto pass_v = [&](const int * toks, int m, int pos) -> bool {
         // D3 (the batched per-class verify tier) is the default: correct (bias-off verify-vs-prefill gate, near-ties
         // only) and faster (verify 167.6 -> ~100 ms/pass).  STRATA_TIER_BATCH=0 = the per-token run_to_dev path.
@@ -1686,7 +1712,7 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
+            const bool dfly_on = dfly_path != nullptr;
             static const bool passv_ahead = std::getenv("STRATA_PASSV_AHEAD") && std::atoi(std::getenv("STRATA_PASSV_AHEAD")) != 0;
             const bool is_tap = !dfly_on && (l == dm_layers[0] || l == dm_layers[1] || l == dm_layers[2]);
             const bool pv_loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);
@@ -1785,35 +1811,6 @@ int main(int argc, char ** argv) {
     // it; a seed under the target says so (that seed is not reproducible).
     std::vector<double> first_seed_gib;
     bool decode_warm = false;
-    // STRATA_DSPARK=<sidecar> (one-shot, greedy): DSpark speculative decoding - the checkpoint's mtp.0-2 draft stack
-    // (ds41_dspark) drafts STRATA_DSPARK_DEPTH (default 4, <= 5) tokens, one dense pass verifies them (pass_v).  The
-    // drafter loads here, before the VRAM expert cache measures the free memory, so the cache sizes around it.
-    // --serve: STRATA_SERVE_DSPARK=<sidecar> (opt-in) - speculative SAMPLING (spec_accept), same output distribution
-    const char * dsp_path = a.serve ? std::getenv("STRATA_SERVE_DSPARK") : std::getenv("STRATA_DSPARK");
-    if (dsp_path && !*dsp_path) dsp_path = nullptr;   // an empty value means off (issue #53)
-    if (a.serve && dsp_path && (!defer_vram || S < 17)) {
-        std::fprintf(stderr, "serve: STRATA_SERVE_DSPARK needs the GPU layer-major prompt path - DSpark off\n");
-        dsp_path = nullptr;
-    }
-#if defined(DS41_HAVE_DSPARK)
-    std::unique_ptr<Ds41DSpark> dsp;
-    // STRATA_DFLY2=<sidecar> (one-shot, greedy, one GPU stage, the head on the trunk's card): the DFly2 block drafter
-    // (ds41_dfly2, AngelSpec dfly2-b6) in DSpark's place - it reads the trunk's own caches (window rings of layers
-    // 28/32/36, layer 20's compressed KV, their indexer picks) and final hidden, so it has no window to seed.
-    const char * dfly_path = a.serve ? nullptr : std::getenv("STRATA_DFLY2");
-    if (dfly_path && !*dfly_path) dfly_path = nullptr;
-    if (dfly_path && dsp_path) { std::fprintf(stderr, "ds41_generate: STRATA_DFLY2 and STRATA_DSPARK are exclusive\n"); return 2; }
-    std::unique_ptr<Ds41DFly2> dfly;
-#else
-    const char * dfly_path = nullptr;
-#endif
-    // --loop-adapter: DSpark verifies through the looped walk (pass_v), so it stays on (its drafter was trained on stock
-    // hiddens: lower acceptance, same output).  DFly2 reads core-layer rings (28 / 32) that the loop keeps per pass: off.
-    if (!a.loop_adapter.empty() && dfly_path) {
-        std::fprintf(stderr, "loop: --loop-adapter - DFly2 speculative decoding off\n");
-        dfly_path = nullptr;
-    }
-    if (!a.loop_adapter.empty() && dsp_path) std::fprintf(stderr, "loop: --loop-adapter with DSpark (looped verify passes)\n");
     auto open_cache = [&]() -> bool {
         const double toc = now_ms();
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
@@ -1824,15 +1821,27 @@ int main(int argc, char ** argv) {
             Ds41DFly2Config fc;
             fc.backend = dense.backend();
             fc.sidecar = dfly_path;
+            fc.exl3_pack = a.exl3_dfly2;
             fc.main_gguf = a.model;
-            // the head on another card (STRATA_REMOTE_HEAD): the drafter loads its own copy (~0.7 GB) beside the caches
+            fc.cuda_device = 0;
             fc.shared_head = pipe.head_offload() ? nullptr : dense.weight("output.weight");
             fc.shared_out_norm = pipe.head_offload() ? nullptr : dense.weight("output_norm.weight");
             dfly = std::make_unique<Ds41DFly2>();
             const double ti = now_ms();
-            if (!dfly->init(fc, err)) { err = "DFly2 init: " + err; dfly.reset(); return false; }
-            std::fprintf(stderr, "\nDFly2: %s, %.2f GB of weights on the card (%.1f s)", dfly_path, dfly->weight_bytes() / 1e9,
-                         (now_ms() - ti) / 1000.0);
+            if (!dfly->init(fc, err)) {
+                if (a.serve) {
+                    std::fprintf(stderr, "serve: DFly2 disabled (%s) - decoding without drafts\n", err.c_str());
+                    dfly.reset();
+                    dfly_path = nullptr;
+                } else {
+                    err = "DFly2 init: " + err;
+                    dfly.reset();
+                    return false;
+                }
+            } else {
+                std::fprintf(stderr, "\nDFly2: %s, %.2f GB of weights on the card (%.1f s)", dfly_path, dfly->weight_bytes() / 1e9,
+                             (now_ms() - ti) / 1000.0);
+            }
         }
         if (dsp_path && !dsp) {
             Ds41DSparkConfig sc;
@@ -2464,6 +2473,9 @@ int main(int argc, char ** argv) {
             if (!a.exl3_experts.empty()) inputs.push_back(a.exl3_experts);
             for (const auto & l : a.loras) inputs.push_back(l.first);
             if (dsp_path) inputs.push_back(dsp_path);
+            if (dfly_path) inputs.push_back(dfly_path);
+            if (!a.exl3_dspark.empty()) inputs.push_back(a.exl3_dspark);
+            if (!a.exl3_dfly2.empty()) inputs.push_back(a.exl3_dfly2);
             std::vector<std::string> environment;
 #ifdef __linux__
             for (char ** variable = ::environ; variable && *variable; ++variable) {
@@ -2653,7 +2665,9 @@ int main(int argc, char ** argv) {
         // it carries over when the next request continues this one (dsp_next = the position its ring expects next);
         // any other reuse resets it (lower acceptance for a while, never a different output).
         int dsp_next = -1;
-        const int sp_depth_serve = std::getenv("STRATA_DSPARK_DEPTH") ? std::max(1, std::min(5, std::atoi(std::getenv("STRATA_DSPARK_DEPTH")))) : 4;
+        const char * df_depth_env = std::getenv("STRATA_DFLY2_DEPTH");
+        const char * sp_depth_env = (dfly_path && df_depth_env && *df_depth_env) ? df_depth_env : std::getenv("STRATA_DSPARK_DEPTH");
+        const int sp_depth_serve = sp_depth_env ? std::max(1, std::min(5, std::atoi(sp_depth_env))) : (dfly_path ? 5 : 4);
         long sv_pass = 0, sv_acc = 0;
 #endif
         // STRATA_SERVE_STEP_MAX: new prompt tokens up to which a request runs on the decode side - passes of
@@ -3321,7 +3335,7 @@ int main(int argc, char ** argv) {
             std::string w, csv, emb_file;
             int max_new = 0, tk = 0;
             int64_t req_prefix = -1;
-            std::string grammar_path, grammar_prefix, grammar_after;
+            std::string grammar_path, grammar_prefix, grammar_after, tap_out_path;
             Q36Grammar grammar;
             float temp = a.temp, top_p = 1.0f, min_p = 0.0f;
             bool req_seeded = false;
@@ -3338,6 +3352,7 @@ int main(int argc, char ** argv) {
                 }
                 const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                 if (k == "grammar") grammar_path = v;
+                else if (k == "tap_out") tap_out_path = v;
                 else if (k == "grammar_after") grammar_after = v;
                 else if (k == "grammar_prefix") grammar_prefix = v;
                 else if (k == "prefix") req_prefix = std::atoll(v.c_str());
@@ -3542,6 +3557,13 @@ int main(int argc, char ** argv) {
                     live_prefix_pending.clear();
                 }
             };
+            if (!tap_out_path.empty()) {
+                dense.drop_park();
+                park_hist.clear();
+                hist.clear();
+                live_id.clear();
+                snap_len = -1;
+            }
             std::string request_prefix_identity;
             if (!persistent_base.empty() && core::prefix::image_state_allowed(
                     std::any_of(rid.begin(),rid.end(),[](uint64_t value){return value!=0;}))) {
@@ -3879,23 +3901,21 @@ int main(int argc, char ** argv) {
             // result) runs on the decode side instead - small dense passes, the cache and the decode biases: the
             // layer-major path streams nearly every expert of every layer whatever the batch size (~18 s for 40 tokens)
             const int delta = total - reused;
-            int sp_tail = 0;   // DSpark: the last new prompt tokens, fed by pass_v (seeds the window)
+            int sp_tail = 0;
 #if defined(DS41_HAVE_DSPARK)
-            if (dsp_path && admit < 0) {   // (an admission decodes on in a slot: no drafts there)
+            if (dsp_path && admit < 0) {
                 if (!(reused > 0 && reused == dsp_next) && dsp) dsp->reset();
                 dsp_next = -1;
                 sp_tail = std::min(128, delta);
+            } else if (dfly_path && admit < 0 && total >= 2) {
+                sp_tail = std::min(1, delta);
             }
 #endif
-            int dh = delta - sp_tail;   // the part the passes / batch feed
+            int dh = delta - sp_tail;
             bool by_step = defer_vram && dh >= 1 && dh <= step_max;
-            // STRATA_SERVE_BATCH_TAIL (default on, =0 the old way): a turn that runs as a layer-major batch anyway takes
-            // its DSpark tail INTO the batch and the seed rows are read off the batch's state (bcap_vh) - the tail as
-            // 16-token exact passes was half of every turn (s11 2026-10-15: +273 tokens 33.5 s = batch 17.1 + tail 15.8).
-            // DSpark drafts are verified, so only the seed's numerics (batch vs pass kernels) change, never the output.
             static const bool batch_tail = !(std::getenv("STRATA_SERVE_BATCH_TAIL") && std::getenv("STRATA_SERVE_BATCH_TAIL")[0] == '0');
             int bcap = 0;
-            if (batch_tail && sp_tail > 0 && !by_step && dh >= 2 && PB > 1) { bcap = sp_tail; dh = delta; }
+            if (dsp_path && batch_tail && sp_tail > 0 && !by_step && dh >= 2 && PB > 1) { bcap = sp_tail; dh = delta; }
             // STRATA_SERVE_BATCH_MIN (tokens; default 128, 0 = off): a turn of at least this many new tokens runs as a
             // layer-major batch even when the passes would take it (every turn up to 128 + STEP_MAX = 224 tokens did:
             // the DSpark tail + the step path).  The batch's floor fell with the routed-only reads.  s11, 512K, prompt s
@@ -3926,7 +3946,11 @@ int main(int argc, char ** argv) {
             }
             bool force_batch = false;
             if (batch_min > 0 && batch_tail && sp_tail > 0 && bcap == 0 && delta >= batch_min && PB > 1 && delta >= 2) {
-                bcap = sp_tail; dh = delta; force_batch = true; by_step = false;
+                if (dsp_path) {
+                    bcap = sp_tail; dh = delta; force_batch = true; by_step = false;
+                } else if (dfly_path && dh >= 2) {
+                    force_batch = true; by_step = false;
+                }
             }
             (void) force_batch;
             // batch slots: a short BGEN prompt is read in the windows, its rows beside the decoding slots' (feed_mixed);
@@ -4066,17 +4090,22 @@ int main(int argc, char ** argv) {
                         static const bool ev_sweeps = wide && !(std::getenv("STRATA_SERVE_DSPARK_EVICT_SWEEPS") &&
                                                                 std::atoi(std::getenv("STRATA_SERVE_DSPARK_EVICT_SWEEPS")) == 0);
                         int64_t fit_wo = 0;
-                        if (!one && ev_sweeps && dsp) {
-                            fit_wo = fit_at((double) frb + (double) dsp->weight_bytes());
+                        const size_t dr_bytes = dsp ? dsp->weight_bytes() : (dfly ? dfly->weight_bytes() : 0);
+                        if (!one && ev_sweeps && dr_bytes > 0) {
+                            fit_wo = fit_at((double) frb + (double) dr_bytes);
                             one = (dh + fit - 1) / fit <= (dh + fit_wo - 1) / fit_wo;
                         }
-                        if (one) std::fprintf(stderr, "serve: DSpark kept for a %d-token batch (%lld columns fit with it loaded, %lld without)\n",
-                                              dh, (long long) fit, (long long) fit_wo);
+                        if (one) std::fprintf(stderr, "serve: %s kept for a %d-token batch (%lld columns fit with it loaded, %lld without)\n",
+                                              dfly ? "DFly2" : "DSpark", dh, (long long) fit, (long long) fit_wo);
                         return one;
                     };
                     if (dsp && dsp_evict > 0 && dh >= dsp_evict && !one_sweep_now()) {
                         dsp.reset();
                         std::fprintf(stderr, "serve: DSpark weights freed for a %d-token batch\n", dh);
+                    }
+                    if (dfly && dsp_evict > 0 && dh >= dsp_evict && !one_sweep_now()) {
+                        dfly.reset();
+                        std::fprintf(stderr, "serve: DFly2 weights freed for a %d-token batch\n", dh);
                     }
                 }
 #endif
@@ -4503,23 +4532,106 @@ int main(int argc, char ** argv) {
             int sp_ids[5] = {0}, sp_tmp[5];
             float sp_conf[5];
 #if defined(DS41_HAVE_DSPARK)
-            // the cache opens before dsp is tested: open_cache() re-creates DSpark when STRATA_SERVE_DSPARK_EVICT freed it
-            // for this prompt's batch (otherwise the tail is skipped and the turn decodes without drafts)
-            if (ok && sp_tail > 0 && defer_vram && !cache_open) {
+            if (ok && (sp_tail > 0 || (regen && dfly_path && admit < 0 && total >= 2)) && defer_vram && !cache_open) {
                 const double to0 = now_ms();
                 if (!open_cache()) { ferr = "VRAM seed failed: " + err; ok = false; }
                 else cache_open = true;
                 ph_open = now_ms() - to0;
             }
-            // STRATA_DSPARK_SAMPLE=1 (opt-in, s25): at temperature > 0 the drafter SAMPLES its block (softmax(logits / T'),
-            // T' = T * STRATA_DSPARK_SAMPLE_T, default 1) and the verify accepts with min(1, p/q) (spec_accept_q) - lossless,
-            // acceptance 1 - TV(p, q) instead of p(argmax q).  T = 0: argmax drafts as before.
+            static const bool dsp_samp = std::getenv("STRATA_DSPARK_SAMPLE") && std::atoi(std::getenv("STRATA_DSPARK_SAMPLE")) != 0;
+            static const float dsp_samp_t = std::getenv("STRATA_DSPARK_SAMPLE_T") ? (float) std::atof(std::getenv("STRATA_DSPARK_SAMPLE_T")) : 1.0f;
             if (dsp) {
-                static const bool dsp_samp = std::getenv("STRATA_DSPARK_SAMPLE") && std::atoi(std::getenv("STRATA_DSPARK_SAMPLE")) != 0;
-                static const float dsp_samp_t = std::getenv("STRATA_DSPARK_SAMPLE_T") ? (float) std::atof(std::getenv("STRATA_DSPARK_SAMPLE_T")) : 1.0f;
                 dsp->set_sampling(dsp_samp && temp > 0 ? temp * dsp_samp_t : 0.0f, dsp_samp ? rng() : 0);
             }
-            if (ok && dsp && sp_tail > 0) {   // the tail through pass_v (chunks of <= 16); routing as the passes
+            if (dfly) {
+                dfly->set_sampling(dsp_samp && temp > 0 ? temp * dsp_samp_t : 0.0f, dsp_samp ? rng() : 0);
+            }
+            std::vector<int32_t> sv_df_sel[3];
+            std::vector<float> sv_df_selm[3], sv_df_x, sv_df_pre;
+            auto serve_dfly_draft = [&](int col, int a_pos, int anchor, int prevtok, int depth, int * out_ids, float * out_conf) -> bool {
+                Ds41DFly2Ctx cx;
+                const auto & tl = dfly->target_layers();
+                const bool dev_be = ggml_backend_dev_type(ggml_backend_get_device(dense.backend())) == GGML_BACKEND_DEVICE_TYPE_GPU;
+                if (dev_be) {
+                    for (int i = 0; i < 3; ++i) {
+                        if (!dense.dfly2_tap_dev(tl[(size_t) i], col, &cx.raw[i], &cx.comp[i],
+                                                 &cx.d_sel[i], &cx.d_selm[i], &cx.K[i],
+                                                 i == 0 ? &cx.d_x : nullptr,
+                                                 i == 0 ? &cx.d_pre : nullptr)) {
+                            ferr = dense.last_error();
+                            return false;
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < 3; ++i) {
+                        if (!dense.dfly2_tap(tl[(size_t) i], col, &cx.raw[i], &cx.comp[i], sv_df_sel[i], sv_df_selm[i], &cx.K[i])) {
+                            ferr = dense.last_error();
+                            return false;
+                        }
+                        cx.sel[i] = sv_df_sel[i].data();
+                        cx.selm[i] = sv_df_selm[i].data();
+                    }
+                    if (!dense.read_state_cols(col, 1, sv_df_x) || !dense.read_pre_col(col, sv_df_pre)) {
+                        ferr = dense.last_error();
+                        return false;
+                    }
+                    cx.x = sv_df_x.data();
+                    cx.pre = sv_df_pre.data();
+                }
+                float pr[5];
+                if (!dfly->draft(cx, a_pos, anchor, prevtok, depth, out_ids, pr)) {
+                    ferr = dfly->last_error();
+                    return false;
+                }
+                for (int i = 0; i < 5; ++i) {
+                    const float q = std::min(std::max(pr[i], 1e-6f), 1.0f - 1e-6f);
+                    out_conf[i] = std::log(q / (1.0f - q));
+                    if (out_ids[i] < 0) out_conf[i] = -30.0f;
+                }
+                return true;
+            };
+            if (ok && dfly && sp_tail > 0) {
+                bias_now = pass_bias;
+                apply_bias();
+                const double tt0 = now_ms();
+                const int i0 = total - sp_tail;
+                if (!pass_v(ids.data() + i0, sp_tail, i0)) {
+                    ok = false;
+                } else {
+                    std::copy(vlog.end() - nv, vlog.end(), last_logits.begin());
+                    sp_t = grammar_sample(grammar, last_logits.data(), nv, temp, tk, top_p, min_p, rng);
+                    if (sp_t < 0) {
+                        ferr = sp_t == -2 ? "nonfinite logits" : "grammar has no valid token";
+                        ok = false;
+                    } else if (!serve_dfly_draft(sp_tail - 1, total, sp_t, ids.back(), sp_depth_serve, sp_ids, sp_conf)) {
+                        ferr = "DFly2 draft: " + ferr;
+                        ok = false;
+                    }
+                }
+                if (ok) { bias_now = true; apply_bias(); }
+                ph_tail = now_ms() - tt0;
+                pp(delta);
+            } else if (ok && regen && dfly && total >= 2 && admit < 0) {
+                const double tt0 = now_ms();
+                sp_t = grammar_sample(grammar, last_logits.data(), nv, temp, tk, top_p, min_p, rng);
+                if (sp_t < 0) {
+                    ferr = sp_t == -2 ? "nonfinite logits" : "grammar has no valid token";
+                    ok = false;
+                } else {
+                    bias_now = pass_bias;
+                    apply_bias();
+                    const int p_tail = (total - 1) & ~1;
+                    const int n_tail = total - p_tail;
+                    if (!pass_v(ids.data() + p_tail, n_tail, p_tail) ||
+                        !serve_dfly_draft(n_tail - 1, total, sp_t, ids.back(), sp_depth_serve, sp_ids, sp_conf)) {
+                        std::fprintf(stderr, "serve: DFly2 regen tail: %s (decoding without drafts)\n", ferr.c_str());
+                        sp_t = -1;
+                    }
+                    bias_now = true;
+                    apply_bias();
+                }
+                ph_tail = now_ms() - tt0;
+            } else if (ok && dsp && sp_tail > 0) {   // the tail through pass_v (chunks of <= 16); routing as the passes
                 bias_now = pass_bias;
                 apply_bias();
                 const double tt0 = now_ms();
@@ -4599,10 +4711,10 @@ int main(int argc, char ** argv) {
             dense.prof_report("turn");
             dense.embd_prof_report("prompt");
             tier.lru_stat_report("prompt");
-            std::fprintf(stderr, "serve: prompt phases: %d new = %d %s (%.2f s: dense %.2f, experts %.2f, logits %.2f) + DSpark tail %d%s "
+            std::fprintf(stderr, "serve: prompt phases: %d new = %d %s (%.2f s: dense %.2f, experts %.2f, logits %.2f) + %s tail %d%s "
                          "(cache open %.2f s, seed %.2f s)\n", delta, dh, by_step ? "passes" : "batch", ph_feed / 1000.0,
                          (fd_dense - fd0[0]) / 1000.0, (fd_tier - fd0[1]) / 1000.0, (fd_logits - fd0[2]) / 1000.0,
-                         bcap > 0 ? bcap_got : sp_tail, bcap > 0 ? " from the batch" : " as passes", ph_open / 1000.0, ph_tail / 1000.0);
+                         dfly ? "DFly2" : "DSpark", bcap > 0 ? bcap_got : sp_tail, bcap > 0 ? " from the batch" : " as passes", ph_open / 1000.0, ph_tail / 1000.0);
             if (tail_keep > 0 && ok) {   // the quality scorer's rows: req%03d.tail.f32, [tail_keep x n_vocab], last prompt row last
                 if (const char * dd = std::getenv("STRATA_SERVE_DUMP")) {
                     char nb[40];
@@ -4700,6 +4812,22 @@ int main(int argc, char ** argv) {
             const char * finish = "length";
             std::vector<float> lg = last_logits;
 #if defined(DS41_HAVE_DSPARK)
+            strata::v41::Df2TapCollector df2_tap;
+            if (!tap_out_path.empty() && ok && total >= 2) {
+                if (dfly && sp_t >= 0) {
+                    if (df2_tap.begin(dense, total, std::max(64, max_new + 8))) {
+                        df2_tap.tap_col(dense, last_logits.data(), nv, dense.pass_size() - 1, total - 1);
+                    }
+                } else {
+                    const int p_tail = (total - 1) & ~1;
+                    const int n_tail = total - p_tail;
+                    if (pass_v(ids.data() + p_tail, n_tail, p_tail)) {
+                        if (df2_tap.begin(dense, total, std::max(64, max_new + 8))) {
+                            df2_tap.tap_col(dense, vlog.data() + (size_t) (n_tail - 1) * nv, nv, n_tail - 1, total - 1);
+                        }
+                    }
+                }
+            }
             // ---- DSpark speculative sampling (as the one-shot loop: P = last fed position, t = the token for P+1,
             // sp_ids = drafts for P+2..; each verify row's distribution is sample_p's, spec_accept keeps it exact)
             long rq_pass = 0, rq_acc = 0;
@@ -4797,6 +4925,7 @@ int main(int argc, char ** argv) {
                     std::printf("T %d\n", tok);
                     std::fflush(stdout);
                     ++gen;
+                    df2_tap.note_emit(tok);
                     grammar.accept(tok);
                     if (is_stop(tok)) { finish = "stop"; return false; }
                     if (max_new > 0 && gen >= max_new) return false;
@@ -4808,21 +4937,21 @@ int main(int argc, char ** argv) {
                     if (max_new > 0) k = std::min(k, max_new - gen);
                     k = std::min(k, ctxv - (P + 3));   // the pass writes P+1 .. P+1+k
                     if (k < 0) break;
-                    // STRATA_DSPARK_CONF=<tau>, as the one-shot loop: verify only the leading drafts whose confidence-head
-                    // probability is >= tau (the emitted tokens are still the trunk's - only the verify width changes)
                     static const float conf_tau_s = std::getenv("STRATA_DSPARK_CONF") ? (float) std::atof(std::getenv("STRATA_DSPARK_CONF")) : -1.0f;
-                    if (conf_tau_s >= 0) {
+                    static const float df_conf_tau_s = std::getenv("STRATA_DFLY2_CONF") ? (float) std::atof(std::getenv("STRATA_DFLY2_CONF")) : -2.0f;
+                    const float eff_conf_tau = dfly ? (df_conf_tau_s >= -1.0f ? df_conf_tau_s : (temp > 0.0f ? 0.26f : conf_tau_s)) : conf_tau_s;
+                    if (eff_conf_tau >= 0) {
                         int kk = 0;
-                        while (kk < k && 1.0f / (1.0f + std::exp(-sp_conf[kk])) >= conf_tau_s) ++kk;
+                        while (kk < k && 1.0f / (1.0f + std::exp(-sp_conf[kk])) >= eff_conf_tau) ++kk;
                         k = kk;
                     }
-                    // STRATA_DSPARK_CUM=<c> (after upstream Strata f73ae5a6): also stop where the product of the leading
-                    // drafts' confidences - the chance they all survive - falls below c.  Lossless, as the cut above.
                     static const float cum_s = std::getenv("STRATA_DSPARK_CUM") ? (float) std::atof(std::getenv("STRATA_DSPARK_CUM")) : -1.0f;
-                    if (cum_s > 0) {
+                    static const float df_cum_s = std::getenv("STRATA_DFLY2_CUM") ? (float) std::atof(std::getenv("STRATA_DFLY2_CUM")) : -2.0f;
+                    const float eff_cum = dfly ? (df_cum_s >= -1.0f ? df_cum_s : (temp > 0.0f ? 0.09f : cum_s)) : cum_s;
+                    if (eff_cum > 0) {
                         float pc = 1.0f;
                         int kk = 0;
-                        while (kk < k && (pc *= 1.0f / (1.0f + std::exp(-sp_conf[kk]))) >= cum_s) ++kk;
+                        while (kk < k && (pc *= 1.0f / (1.0f + std::exp(-sp_conf[kk]))) >= eff_cum) ++kk;
                         k = kk;
                     }
                     const bool refeed = dirty && ((P + 1) & 1);
@@ -4901,7 +5030,8 @@ int main(int argc, char ** argv) {
                     for (; acc < k; ++acc) {
                         grammar_status = grammar_dist(trial, vlog.data() + (size_t) (r0 + acc) * nv, nv, temp, tk, top_p, min_p, dist);
                         if (grammar_status <= 0) break;
-                        if (!is_lk && dsp && dsp->draft_q(acc, sp_q)) {
+                        const bool have_q = !is_lk && (dsp ? dsp->draft_q(acc, sp_q) : (dfly ? dfly->draft_q(acc, sp_q) : false));
+                        if (have_q) {
                             static const bool ss_on = std::getenv("STRATA_DSPARK_SAMPLE_STATS") != nullptr;
                             if (ss_on && acc < 5) {
                                 int qa = 0;
@@ -4964,9 +5094,19 @@ int main(int argc, char ** argv) {
                     }
                     int spos[kVerify + 1];
                     for (int i = 0; i <= acc; ++i) spos[i] = P + 1 + i;
+                    if (df2_tap.active) {
+                        for (int i = 0; i <= acc; ++i) {
+                            if (!df2_tap.tap_col(dense, vlog.data() + (size_t) (r0 + i) * nv, nv, r0 + i, P + 1 + i)) break;
+                        }
+                    }
                     int drafts[kVerify];
                     for (int i = 0; i < k; ++i) drafts[i] = dr[i];
-                    if (!dsp->step(vh.data() + (size_t) r0 * 3 * n_embd, spos, acc + 1, tn, sp_ids, sp_conf)) {
+                    if (dfly) {
+                        const int ptok = acc == 0 ? t : drafts[acc - 1];
+                        if (!serve_dfly_draft(r0 + acc, P + 2 + acc, tn, ptok, sp_depth_serve, sp_ids, sp_conf)) {
+                            ferr = "DFly2 draft: " + ferr; finish = "error"; break;
+                        }
+                    } else if (!dsp->step(vh.data() + (size_t) r0 * 3 * n_embd, spos, acc + 1, tn, sp_ids, sp_conf)) {
                         ferr = "DSpark step: " + dsp->last_error(); finish = "error"; break;
                     }
                     sq_ms[0] += tq1 - tq0; sq_ms[1] += tq2 - tq1; sq_ms[2] += now_ms() - tq2;
@@ -5030,15 +5170,26 @@ int main(int argc, char ** argv) {
                 std::printf("T %d\n", tok);
                 std::fflush(stdout);
                 ++gen;
+#if defined(DS41_HAVE_DSPARK)
+                df2_tap.note_emit(tok);
+#endif
                 if (is_stop(tok)) { finish = "stop"; break; }
                 if ((max_new > 0 && gen >= max_new) || pos + 1 >= ctxv) break;
                 if (!step(tok, pos) || !head_logits(0, 1, lg.data())) { finish = "error"; break; }
+#if defined(DS41_HAVE_DSPARK)
+                if (df2_tap.active) df2_tap.tap_col(dense, lg.data(), nv, 0, pos);
+#endif
                 dec_fed_end = pos + 1;
                 hist.push_back(tok);
                 ++pos;
                 tier.rebalance_tick();
             }
             const double dec_ms = now_ms() - td0;
+#if defined(DS41_HAVE_DSPARK)
+            if (!tap_out_path.empty() && df2_tap.active && std::strcmp(finish, "error") != 0) {
+                df2_tap.finish_and_write(tap_out_path, ids);
+            }
+#endif
             const Ds41MoeStats st = tier.stats();
             if (gen > 0 && std::strcmp(finish, "error") != 0) decode_warm = true;
             if (std::strcmp(finish, "error") == 0) {
@@ -5079,38 +5230,32 @@ int main(int argc, char ** argv) {
                                  100.0 * fp_hit[k][2] / std::max(1LL, fp_miss[k]));
                 std::fprintf(stderr, "\n");
             }
-            if (vram_trace) {   // who holds the card while decoding (the expert slots are the rest)
+            if (vram_trace) {
                 size_t tf = 0, tt = 0;
                 ggml_backend_dev_memory(ggml_backend_get_device(be), &tf, &tt);
                 double dsp_gib = 0.0;
 #if defined(DS41_HAVE_DSPARK)
                 if (dsp) dsp_gib = (double) dsp->weight_bytes() / 1073741824.0;
+                else if (dfly) dsp_gib = (double) dfly->weight_bytes() / 1073741824.0;
 #endif
-                std::fprintf(stderr, "vram ledger: %s; DSpark weights %.2f GiB; free %.2f of %.2f GiB\n",
-                             dense.vram_ledger().c_str(), dsp_gib, tf / 1073741824.0, tt / 1073741824.0);
+                std::fprintf(stderr, "vram ledger: %s; %s weights %.2f GiB; free %.2f of %.2f GiB\n",
+                             dense.vram_ledger().c_str(), dfly ? "DFly2" : "DSpark", dsp_gib, tf / 1073741824.0, tt / 1073741824.0);
             }
             if (const Ds41Dense::RouteMeter rm = dense.route_meter(false); rm.on && rm.slots > 0)
                 std::fprintf(stderr, "serve: routing vs exact: %.2f%% of expert picks swapped, %.2f%% of router weight kept (%lld slots)\n",
                              100.0 * (double) rm.swaps / (double) rm.slots, 100.0 * rm.weight_kept, rm.slots);
-            if (vram_trace) {   // who holds the card while decoding (the expert slots are the rest)
-                size_t tf = 0, tt = 0;
-                ggml_backend_dev_memory(ggml_backend_get_device(be), &tf, &tt);
-                double dsp_gib = 0.0;
 #if defined(DS41_HAVE_DSPARK)
-                if (dsp) dsp_gib = (double) dsp->weight_bytes() / 1073741824.0;
-#endif
-                std::fprintf(stderr, "vram ledger: %s; DSpark weights %.2f GiB; free %.2f of %.2f GiB\n",
-                             dense.vram_ledger().c_str(), dsp_gib, tf / 1073741824.0, tt / 1073741824.0);
-            }
-#if defined(DS41_HAVE_DSPARK)
-            if (rq_pass > 0)
-                std::fprintf(stderr, "serve: DSpark %ld passes, %.2f tokens/pass (all requests %.2f)\n", rq_pass,
+            if (rq_pass > 0) {
+                std::fprintf(stderr, "serve: %s %ld passes, %.2f tokens/pass (all requests %.2f)\n",
+                             dfly ? "DFly2" : "DSpark", rq_pass,
                              1.0 + (double) rq_acc / rq_pass, 1.0 + (double) sv_acc / std::max(1L, sv_pass));
                 if (ss_n[0] > 0) {
-                    std::fprintf(stderr, "serve: DSpark sample stats (expected acceptance per draft row: argmax p(argmax q) / sampled 1-TV, n):");
+                    std::fprintf(stderr, "serve: %s sample stats (expected acceptance per draft row: argmax p(argmax q) / sampled 1-TV, n):",
+                                 dfly ? "DFly2" : "DSpark");
                     for (int r = 0; r < 5; ++r) if (ss_n[r]) std::fprintf(stderr, " r%d %.3f/%.3f n%ld", r, ss_det[r] / ss_n[r], ss_tv[r] / ss_n[r], ss_n[r]);
                     std::fputc('\n', stderr);
                 }
+            }
             if (rq_pass > 0) {
                 const double n = (double) rq_pass;
                 std::fprintf(stderr, "serve: pass split %.2f ms/pass = verify %.2f (dense %.2f, tier %.2f, taps %.2f, logits %.2f) "
@@ -5274,6 +5419,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
 #if defined(DS41_HAVE_DSPARK)
+    strata::v41::Df2TapCollector one_df2_tap;
+    const char * one_tap_out = std::getenv("STRATA_DUMP_DFLY2_TAP");
     int sp_bonus = -1;   // the trunk's token for position L (argmax of the last prompt row) and DSpark's first drafts
     int sp_ids[5] = {0}, sp_tmp[5];
     float sp_conf[5] = { 10, 10, 10, 10, 10 };   // DFly2 has no confidence head: every draft passes the filters
@@ -5318,6 +5465,9 @@ int main(int argc, char ** argv) {
         const int i0 = (int) prompt.size() - sp_tail;
         if (!pass_v(prompt.data() + i0, sp_tail, i0)) { std::fprintf(stderr, "ds41_generate: DFly2 tail: %s\n", ferr.c_str()); return 1; }
         std::copy(vlog.end() - nv, vlog.end(), last_logits.begin());
+        if (one_tap_out && *one_tap_out && one_df2_tap.begin(dense, (int) prompt.size(), a.n_predict + 8)) {
+            one_df2_tap.tap_col(dense, last_logits.data(), nv, sp_tail - 1, (int) prompt.size() - 1);
+        }
         sp_bonus = (int) (std::max_element(last_logits.begin(), last_logits.end()) - last_logits.begin());
         if (!forced.empty()) sp_bonus = forced[0];
         if (!dfly_draft(sp_tail - 1, (int) prompt.size(), sp_bonus, prompt.back(), spec_depth, sp_ids)) {
@@ -5339,6 +5489,9 @@ int main(int argc, char ** argv) {
             const bool last = i0 + m == (int) prompt.size();
             if (last) {
                 std::copy(vlog.end() - nv, vlog.end(), last_logits.begin());
+                if (one_tap_out && *one_tap_out && one_df2_tap.begin(dense, (int) prompt.size(), a.n_predict + 8)) {
+                    one_df2_tap.tap_col(dense, last_logits.data(), nv, m - 1, (int) prompt.size() - 1);
+                }
                 sp_bonus = (int) (std::max_element(last_logits.begin(), last_logits.end()) - last_logits.begin());
                 if (!forced.empty()) sp_bonus = forced[0];
             }
@@ -5429,6 +5582,7 @@ int main(int argc, char ** argv) {
             std::printf("%d\n", tok);
             std::fflush(stdout);
             ++gen;
+            one_df2_tap.note_emit(tok);
             return !(std::find(a.stop.begin(), a.stop.end(), tok) != a.stop.end() || tok == (int) G.eos || gen >= a.n_predict);
         };
         // STRATA_DSPARK_CONF=<tau>: verify only the leading drafts whose confidence-head probability (sigmoid of
@@ -5535,6 +5689,11 @@ int main(int argc, char ** argv) {
             }
             int spos[6];
             for (int i = 0; i <= acc; ++i) spos[i] = P + 1 + i;
+            if (one_df2_tap.active) {
+                for (int i = 0; i <= acc; ++i) {
+                    if (!one_df2_tap.tap_col(dense, vlog.data() + (size_t) (r0 + i) * nv, nv, r0 + i, P + 1 + i)) break;
+                }
+            }
             const int drafts[5] = { sp_ids[0], sp_ids[1], sp_ids[2], sp_ids[3], sp_ids[4] };
             const double td = now_ms();
             if (dfly) {   // anchor g[acc] at P+2+acc; the last accepted row = pass row r0+acc (position P+1+acc)
@@ -5593,6 +5752,9 @@ int main(int argc, char ** argv) {
                          "draft %.2f ms/pass%s\n", dfly ? "DFly2" : "DSpark", sp_pass, (double) sp_acc / sp_pass, sp_full, sp_refeed,
                          sp_vms / sp_pass, sp_dms / sp_pass,
                          dfly ? (" (blocks+slot1 " + std::to_string(df_main_ms / std::max(1L, sp_pass)) + " ms)").c_str() : "");
+        if (one_tap_out && *one_tap_out && one_df2_tap.active) {
+            one_df2_tap.finish_and_write(one_tap_out, prompt);
+        }
     }
 #endif
     for (; !spec && gen < a.n_predict; ++gen) {

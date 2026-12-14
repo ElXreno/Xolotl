@@ -25,9 +25,14 @@ export STRATA_SERVE_PASS_BIAS="${STRATA_SERVE_PASS_BIAS:-0}"
 # depth 4 with the confidence-head trim at 0.6 (s11: +30% avg, prose 9.5 -> 17.3 tok/s).  STRATA_SERVE_DSPARK= (empty)
 # turns it off.  The engine args (strata-ds41.json): route bias x0.5 + file 0.3, --arena-adapt, arena 64 GiB, --kv-fp4.
 DSPARK_SIDECAR=/media/mal/NVME1TB/Xolotl/deepseek-v4.1/sidecar/V41-MTP-Vision.Q2_K.gguf
-export STRATA_SERVE_DSPARK="${STRATA_SERVE_DSPARK-$DSPARK_SIDECAR}"
+if [ -n "${STRATA_SERVE_DFLY2:-}" ]; then
+    export STRATA_SERVE_DSPARK="${STRATA_SERVE_DSPARK:-}"
+    export STRATA_DSPARK_DEPTH="${STRATA_DSPARK_DEPTH:-5}"
+else
+    export STRATA_SERVE_DSPARK="${STRATA_SERVE_DSPARK-$DSPARK_SIDECAR}"
+    export STRATA_DSPARK_DEPTH="${STRATA_DSPARK_DEPTH:-4}"
+fi
 export STRATA_DSPARK_KEEP="${STRATA_DSPARK_KEEP:-$PWD/tools/v41/serve/dspark_expert_counts.txt:64}"
-export STRATA_DSPARK_DEPTH="${STRATA_DSPARK_DEPTH:-4}"
 export STRATA_DSPARK_CONF="${STRATA_DSPARK_CONF:-0.6}"
 # s6 (2026-10-17, verify/s6/improve2): prompt-lookup drafts of up to 14 tokens in the DSpark loop - a copy of the
 # context (edits, rewrites) verified like any draft, so the output is the same (greedy edit text identical; 1040/1077

@@ -4950,6 +4950,29 @@ bool Ds41Dense::dfly2_tap(int il, int col, ggml_tensor ** raw, ggml_tensor ** co
     return true;
 }
 
+bool Ds41Dense::dfly2_tap_dev(int il, int col, ggml_tensor ** raw, ggml_tensor ** comp,
+                              const int32_t ** d_sel, const float ** d_selm, int * K,
+                              const float ** d_x, const float ** d_pre) {
+    Impl & im = *p_;
+    if (il < 0 || il >= (int) im.ly.size()) { im.err = "dfly2_tap_dev: bad layer"; return false; }
+    const auto & L = im.ly[(size_t) il];
+    if (!L.idx_src || !L.ratio || L.kvl < 0 || !L.raw || !L.sel) {
+        im.err = "dfly2_tap_dev: layer " + std::to_string(il) + " is not an index source";
+        return false;
+    }
+    if (col < 0 || col >= im.n || col >= im.NC) { im.err = "dfly2_tap_dev: column outside the pass"; return false; }
+    *raw = L.raw;
+    *comp = im.ly[(size_t) L.kvl].comp;
+    const int64_t cap = im.pass_cap[L.ratio];
+    const int64_t k = std::min<int64_t>(cap, im.ITOP);
+    *K = (int) k;
+    *d_sel = reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(L.sel->data) + (size_t) col * L.sel->nb[1]);
+    *d_selm = reinterpret_cast<const float *>(static_cast<const uint8_t *>(L.selm->data) + (size_t) col * L.selm->nb[1]);
+    if (d_x) *d_x = reinterpret_cast<const float *>(static_cast<const uint8_t *>(im.x_state->data) + (size_t) col * (size_t) (im.D * im.HC) * sizeof(float));
+    if (d_pre) *d_pre = reinterpret_cast<const float *>(static_cast<const uint8_t *>(im.pre_state->data) + (size_t) col * (size_t) im.HC * sizeof(float));
+    return true;
+}
+
 bool Ds41Dense::read_pre_col(int col, std::vector<float> & pre) {
     Impl & im = *p_;
     if (col < 0 || col >= im.NC) { im.err = "read_pre_col: bad column"; return false; }

@@ -369,6 +369,9 @@ public:
     /// index source layer with a compressed source.
     bool dfly2_tap(int il, int col, ggml_tensor ** raw, ggml_tensor ** comp, std::vector<int32_t> & sel,
                    std::vector<float> & mask, int * K);
+    bool dfly2_tap_dev(int il, int col, ggml_tensor ** raw, ggml_tensor ** comp,
+                       const int32_t ** d_sel, const float ** d_selm, int * K,
+                       const float ** d_x, const float ** d_pre);
     bool read_pre_col(int col, std::vector<float> & pre);
     /// ---- --loop-adapter (cfg.loop_adapter).  The driver runs layers 0..core_lo-1, loop_anchor(), then for p = 0..T-1
     /// the core layers (loop_next(p) before every pass p >= 1), then loop_coda() and the coda + the rest.  Every call is
