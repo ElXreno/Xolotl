@@ -334,6 +334,7 @@ class DsmlOutputParser(OutputParser):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._tools_disabled = bool(self.declared_only and not self.schemas and not self.deferred)
         self.dsml = DsmlTranslator(known=lambda name: name in self.schemas)
         # The 2-bit sets often write the whole answer after <think> and stop (EOS) without </think>: everything would be reasoning and
         # the reply empty (P2003 install test, 4 of 4 prompts).  The reasoning text is kept here; finish() hands it over as the answer
@@ -362,6 +363,8 @@ class DsmlOutputParser(OutputParser):
         and the client read it as the answer (2026-11-03: history with a `bash` call, tools = [write] only: the model
         called bash again, 4 of 6 replies were that markup).  The client gets the call it can answer with an error.
         A call the model wrote in the Qwen form is one too where it acts: at the start of a line, outside code."""
+        if self._tools_disabled:
+            return False
         if super()._callable(name) or name in self.dsml.opened:
             return True
         at = self.buf.find(CALL_START)
@@ -370,6 +373,8 @@ class DsmlOutputParser(OutputParser):
     def _bare_opener(self) -> tuple[int, bool]:
         """... and so is `<function=NAME>` with no wrapper, where the base parser wants a declared tool.  Not on the line
         after a `<tool_call>` that was already read as text: that is the rest of a quote."""
+        if self._tools_disabled:
+            return -1, False
         found = super()._bare_opener()
         if found[0] >= 0:
             return found
@@ -555,10 +560,19 @@ class DsmlOutputParser(OutputParser):
         return out
 
     def feed(self, delta: str):
+        if self._tools_disabled:
+            return self._watch(super().feed(delta))
         return self._watch(self._apply(self.dsml.feed_items(delta)))
 
     def finish(self, reason: str | None = None):
         normal = reason in (None, "stop")
+        if self._tools_disabled:
+            out = self._watch(super().finish(reason))
+            text = "".join(self._reasoning).strip()
+            if normal and text and not self._answered:
+                self._answered = True
+                out.append(Event("content", text))
+            return out
         out = self._watch(self._apply(self.dsml.flush_items(keep_unclosed=normal)))
         if self._rcall is not None:
             rc = self._rcall

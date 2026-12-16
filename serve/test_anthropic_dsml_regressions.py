@@ -378,6 +378,59 @@ class ServerRegressions(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_keep_tool_prefix_tool_choice_none_blocks_dsml_and_deferred(self):
+        import http.server
+        import json
+        import threading
+        import urllib.request
+        from serve.server import make_handler
+
+        tok = mini_tokenizer()
+        script = '<think>plan</think>Answer only.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="Read">\n<｜DSML｜ parameter name="path" string="true">/etc/hosts</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+        engine = DsEngine(tok, script, max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(TEMPLATE))
+        svc.set_family("deepseek41")
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc))
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/messages"
+            tools = [
+                {"name": "Read", "description": "Read a file",
+                 "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                {"name": "DeferredTool", "description": "Hidden", "defer_loading": True,
+                 "input_schema": {"type": "object", "properties": {}}},
+            ]
+            body = {
+                "model": "deepseek-v4.1-flash",
+                "max_tokens": 128,
+                "stream": False,
+                "tools": tools,
+                "tool_choice": {"type": "none"},
+                "messages": [{"role": "user", "content": "summarize"}],
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "anthropic-version": "2023-06-01",
+                    "X-Strata-Keep-Tool-Prefix": "1",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                resp = json.loads(r.read().decode())
+            types = [b["type"] for b in resp["content"]]
+            self.assertNotIn("tool_use", types)
+            self.assertEqual(resp["stop_reason"], "stop_sequence")
+            text = "".join(b.get("text", "") for b in resp["content"] if b["type"] == "text")
+            self.assertIn("Answer only.", text)
+            self.assertNotIn("DSML", text)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

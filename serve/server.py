@@ -10413,6 +10413,7 @@ def make_handler(svc: Service):
             disable_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
             if disable_tools:
                 callable_tools = None
+                deferred = False
                 if not keep_tool_prefix:
                     tools = None
                 elif tools:
