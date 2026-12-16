@@ -13,6 +13,10 @@
 #include <mutex>
 #include <new>
 
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
 #ifdef DS41_POOL_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -153,7 +157,7 @@ struct Ds41ConvPool::Impl {
         if (ns == 0) return false;
         uint8_t * p = nullptr;
 #ifdef DS41_POOL_CUDA
-        if (cfg.cuda) {
+        if (cfg.cuda && cfg.pinned_host) {
             cudaSetDevice(cfg.device);
             const cudaError_t e = cudaHostAlloc((void **) &p, ns * cfg.slab_bytes, cudaHostAllocPortable);
             if (e != cudaSuccess) { err = std::string("pool: cudaHostAlloc: ") + cudaGetErrorString(e); cudaGetLastError(); return false; }
@@ -188,7 +192,13 @@ struct Ds41ConvPool::Impl {
         return s;
     }
     void unref(uint32_t s) {
-        if (--slab_ref[s] == 0) { slab_free.push_back(s); --slabs_used; }
+        if (--slab_ref[s] == 0) {
+#if defined(__linux__) && defined(MADV_FREE)
+            if (!cfg.cuda || !cfg.pinned_host) madvise(slab_ptr[s], cfg.slab_bytes, MADV_FREE);
+#endif
+            slab_free.push_back(s);
+            --slabs_used;
+        }
     }
     void unref_bnd(std::shared_ptr<Bnd> & b) {
         if (b.use_count() == 1) {
@@ -412,7 +422,10 @@ Ds41ConvPool::~Ds41ConvPool() {
         im.reap(true, nullptr);
         for (cudaEvent_t e : im.ev_free) cudaEventDestroy(e);
         if (im.st) cudaStreamDestroy(im.st);
-        for (uint8_t * e : im.extents) cudaFreeHost(e);
+        for (uint8_t * e : im.extents) {
+            if (im.cfg.pinned_host) cudaFreeHost(e);
+            else ds41_sys::aligned_free(e);
+        }
         return;
     }
 #endif
@@ -810,7 +823,7 @@ Ds41PoolStats Ds41ConvPool::stats() const {
     for (const auto & [id, r] : im.recs) { s.pinned += r.pinned; s.boundaries += r.bnd.size(); }
     s.slabs_used = im.slabs_used;
     s.slabs_total = im.slab_ptr.size();
-    s.pinned_allocated = im.slab_ptr.size() * im.cfg.slab_bytes;
+    s.pinned_allocated = (im.cfg.cuda && im.cfg.pinned_host) ? im.slab_ptr.size() * im.cfg.slab_bytes : 0;
     s.host_bytes = im.host_bytes;
     s.used_bytes = im.used_bytes();
     return s;

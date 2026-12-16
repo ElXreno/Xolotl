@@ -2469,7 +2469,8 @@ int main(int argc, char ** argv) {
 #ifdef __linux__
             for (char ** variable = ::environ; variable && *variable; ++variable) {
                 const std::string value(*variable);
-                if ((value.rfind("STRATA_", 0) == 0 && value.rfind("STRATA_PREFIX_CACHE_", 0) != 0) ||
+                if ((value.rfind("STRATA_", 0) == 0 && value.rfind("STRATA_PREFIX_CACHE_", 0) != 0 &&
+                     value.rfind("STRATA_CONV_POOL=", 0) != 0) ||
                     value.rfind("DS41_", 0) == 0 || value.rfind("GGML_", 0) == 0 ||
                     value.rfind("V41_", 0) == 0 || value.rfind("CUDA_", 0) == 0 ||
                     value.rfind("HIP_", 0) == 0 || value.rfind("ROCR_", 0) == 0 || value.rfind("OMP_", 0) == 0)

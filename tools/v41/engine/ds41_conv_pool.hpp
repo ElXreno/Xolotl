@@ -81,6 +81,7 @@ struct Ds41PoolConfig {
     int max_boundaries = 4;                      ///< per record: the first (deepest shared root) + the newest ones
     double pinned_max_frac = 0.5;                ///< pinned records may hold at most this share of the budget
     bool cuda = true;                            ///< false: plain host memory + memcpy (tests; "device" = host pointers)
+    bool pinned_host = true;
     int device = 0;                              ///< CUDA device of the targets
     bool verify = false;                         ///< checksum every slab after save, check before restore (debug)
     bool prealloc = false;                       ///< take the whole budget at init (else extents as saves need them)

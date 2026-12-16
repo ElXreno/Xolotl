@@ -244,7 +244,7 @@ private:
 /// async copies on its own stream) behind the same calls.  cuda = false on the CPU backend (the tensors are host memory).
 class Ds41ConvStorePinned {
 public:
-    bool init(const Ds41Dense & d, int64_t ctx, size_t budget, bool cuda, std::string & err) {
+    bool init(const Ds41Dense & d, int64_t ctx, size_t budget, bool cuda, bool pinned_host, std::string & err) {
         Ds41PoolLayout lay;
         if (!ds41_pool_from_dense(d, ctx, lay, snap_, live_)) { err = "pool layout from the dense half failed"; return false; }
         ctx_ = ctx;
@@ -252,6 +252,7 @@ public:
         Ds41PoolConfig c;
         c.budget_bytes = budget;
         c.cuda = cuda;
+        c.pinned_host = pinned_host;
         return pool_.init(lay, c, err);
     }
     int64_t save(Ds41Dense & dense, const int * tokens, const uint64_t * ident, size_t ident_n, int64_t n,
@@ -352,9 +353,10 @@ public:
         if (budget == 0) return true;
         const char * e = std::getenv("STRATA_CONV_POOL");
 #if defined(DS41_POOL_CUDA)
+        const bool pageable = e && std::strcmp(e, "pageable") == 0;
         if (!(e && std::strcmp(e, "host") == 0)) {
             pin_ = std::make_unique<Ds41ConvStorePinned>();
-            if (pin_->init(d, ctx, budget, cuda, err)) { kind_ = "pinned"; return true; }
+            if (pin_->init(d, ctx, budget, cuda, !pageable, err)) { kind_ = pageable ? "pageable" : "pinned"; return true; }
             pin_.reset();
             return false;
         }
