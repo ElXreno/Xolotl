@@ -158,6 +158,47 @@ class Served(unittest.TestCase):
                 msgs.append({"role": "assistant", "content": text()})
         self.assertGreater(reused, 1000)
 
+    def test_encode_at_offsets_matches_full_tokenizer_and_reuses_prefix(self):
+        from strata_tokenizer import BYTE_TO_UNICODE, PromptEncoder, Tokenizer
+
+        vocab = [BYTE_TO_UNICODE[b] for b in range(256)] + ["ab", "de", "12", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+        types = [1] * (len(vocab) - 4) + [3, 3, 4, 4]
+        tok = Tokenizer(vocab, ["a b", "d e", "1 2"], types, "qwen35", None)
+        pe = PromptEncoder(tok, keep=4)
+        rng = random.Random(2026)
+        specials = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+        words = ["abc ", "def", "12345 ", "\n", "xyz", " <thi"]
+
+        def make_chunk():
+            return "".join(rng.choice(specials if rng.random() < 0.25 else words) for _ in range(rng.randint(2, 10)))
+
+        reused = 0
+        for conv in range(40):
+            text = "<|im_start|>system\n" + make_chunk() + "<|im_end|>\n"
+            sys_off = len(text) - rng.randint(0, 12)
+            plain = []
+            for turn in range(6):
+                base = len(text)
+                if rng.random() < 0.4:
+                    q = rng.choice(specials)
+                    text += "pre " + q + " post"
+                    plain.append((base + 4, base + 4 + len(q)))
+                text += "<|im_start|>user\n" + make_chunk() + "<|im_end|>\n"
+                if rng.random() < 0.15 and len(text) > 40:
+                    cut = rng.randint(20, len(text) - 10)
+                    text = text[:cut] + make_chunk()
+                    plain = [(a, b) for a, b in plain if b <= cut]
+                    sys_off = min(sys_off, len(text))
+                offs = [0, sys_off, len(text) - rng.randint(0, 5), len(text), len(text) + 3]
+                got_ids, got_pos = pe.encode_at_offsets(text, offs, plain=plain, store=True)
+                ref_ids, ref_pos = tok.encode_at_offsets(text, offs, parse_special=True, plain=plain)
+                with self.subTest(conv=conv, turn=turn):
+                    self.assertEqual(got_ids, ref_ids)
+                    self.assertEqual(got_pos, ref_pos)
+                if turn > 0 and pe.last_reused > 0:
+                    reused += 1
+        self.assertGreater(reused, 100)
+
 
 if __name__ == "__main__":
     unittest.main()

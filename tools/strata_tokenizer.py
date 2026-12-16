@@ -718,13 +718,19 @@ class PromptEncoder:
         self.tok, self.keep = tok, keep
         # (text, plain spans, ids, mark ends, mark counts, index of the first mark extend() added or None)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        self._snaps: dict[int, dict[int, int]] = {}
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+    def _prune_snaps_locked(self) -> None:
+        live = {id(e) for e in self.entries}
+        self._snaps = {k: v for k, v in self._snaps.items() if k in live}
+
+    def _encode_core(self, text: str, plain=()):
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
+            snaps_snapshot = dict(self._snaps)
         margin = self.tok.max_special_len - 1
         src, cut_k = None, -1
         for e in entries:
@@ -742,6 +748,7 @@ class PromptEncoder:
             ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
             self.last_reused = 0
+            cut_c, src_snaps = -1, None
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
@@ -750,14 +757,60 @@ class PromptEncoder:
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
+            cut_c, src_snaps = c, snaps_snapshot.get(id(src))
+        return plain, ids, ends, counts, src, cut_k, cut_c, src_snaps
+
+    def _store_entry(self, text: str, plain: tuple, ids: list[int], ends: list[int], counts: list[int], src, cut_k: int, snap_map: dict[int, int] | None):
+        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        entry = (text, plain, ids, ends, counts, None)
+        with self.lock:
+            self.entries = [entry] + [e for e in self.entries if e is not old][:self.keep - 1]
+            if snap_map:
+                self._snaps[id(entry)] = snap_map
+            self._prune_snaps_locked()
+
+    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        plain, ids, ends, counts, src, cut_k, _, _ = self._encode_core(text, plain)
         if not store:
             return ids
-        # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
-        # prompts one conversation: only the entry whose text is mostly reused is replaced
-        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
-        with self.lock:
-            self.entries = [(text, plain, ids, ends, counts, None)] + [e for e in self.entries if e is not old][:self.keep - 1]
+        self._store_entry(text, plain, ids, ends, counts, src, cut_k, None)
         return list(ids)
+
+    def encode_at_offsets(self, text: str, offsets: list[int], plain=(), store: bool = True) -> tuple[list[int], list[int]]:
+        plain, ids, ends, counts, src, cut_k, cut_c, src_snaps = self._encode_core(text, plain)
+        new_snaps: dict[int, int] = {k: v for k, v in (src_snaps or {}).items() if k <= cut_c}
+        positions: list[int] = []
+        tlen = len(text)
+        n_ids = len(ids)
+        for off in offsets:
+            if off <= 0:
+                positions.append(0)
+                continue
+            if off >= tlen:
+                positions.append(n_ids)
+                continue
+            cached = new_snaps.get(off)
+            if cached is not None:
+                positions.append(cached)
+                continue
+            j = bisect.bisect_right(ends, off)
+            if j > 0 and ends[j - 1] == off:
+                pos = counts[j - 1]
+            else:
+                a = ends[j - 1] if j > 0 else 0
+                b = ends[j] if j < len(ends) else tlen
+                base_tok = counts[j - 1] if j > 0 else 0
+                sub_plain = tuple((max(x, a) - a, min(y, b) - a) for x, y in plain if y > a and x < b)
+                sub_ids, sub_pos = self.tok.encode_at_offsets(text[a:b], [off - a], parse_special=True, plain=sub_plain)
+                span_toks = (counts[j] if j < len(ends) else n_ids) - base_tok
+                rel = sub_pos[0] if len(sub_ids) == span_toks else min(sub_pos[0], span_toks)
+                pos = base_tok + rel
+            new_snaps[off] = pos
+            positions.append(pos)
+        if not store:
+            return ids, positions
+        self._store_entry(text, plain, ids, ends, counts, src, cut_k, new_snaps)
+        return list(ids), positions
 
     def extend(self, prompt_ids: list[int], generated: list[int]) -> bool:
         """A reply to the kept prompt `prompt_ids` (or one that starts with it) was generated: its entry is continued
@@ -799,13 +852,18 @@ class PromptEncoder:
             return False
         entry = (text, src[1], src[2] + gen, ends, counts, first)
         with self.lock:
+            prev_snaps = self._snaps.get(id(src))
             self.entries = [entry] + [e for e in self.entries if e is not src][:self.keep - 1]
+            if prev_snaps:
+                self._snaps[id(entry)] = dict(prev_snaps)
+            self._prune_snaps_locked()
         return True
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
         with self.lock:
             self.entries = [e for e in self.entries if e[2] != ids]
+            self._prune_snaps_locked()
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory

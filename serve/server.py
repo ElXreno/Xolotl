@@ -6423,6 +6423,10 @@ class Service:
             prompt = "".join(out)
             plain = [(a - len(cache_marker) * sum(o < a for o in raw_offs),
                       b - len(cache_marker) * sum(o < b for o in raw_offs)) for a, b in plain]
+            if self.prompts is not None and hasattr(self.prompts, "encode_at_offsets") and hasattr(self.tok, "encode_at_offsets"):
+                ids, pos = self.prompts.encode_at_offsets(prompt, offs[-4:], plain=plain, store=store)
+                self.embeddings.snaps = sorted(set(p for p in pos if 0 < p < len(ids)))
+                return ids
             if hasattr(self.tok, "encode_at_offsets"):
                 ids, pos = self.tok.encode_at_offsets(prompt, offs[-4:], parse_special=True, plain=plain)
                 self.embeddings.snaps = sorted(set(p for p in pos if 0 < p < len(ids)))

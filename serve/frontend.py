@@ -600,29 +600,86 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
+_LITERAL_PLAN_LOCK = threading.Lock()
+_LITERAL_PLANS: list[tuple] = []
+
+
+def _compact_char_class(chars) -> str:
+    ords = sorted(ord(c) for c in chars)
+    parts = []
+    a = b = ords[0]
+    for x in ords[1:]:
+        if x == b + 1:
+            b = x
+        else:
+            parts.append(re.escape(chr(a)) if a == b else f"{re.escape(chr(a))}-{re.escape(chr(b))}")
+            a = b = x
+    parts.append(re.escape(chr(a)) if a == b else f"{re.escape(chr(a))}-{re.escape(chr(b))}")
+    return "[" + "".join(parts) + "]"
+
+
+def _literal_plan(tags: dict[str, str]):
+    for entry in _LITERAL_PLANS:
+        if entry[0] is tags:
+            return entry
+    keys = [k for k in tags if k]
+    prefixes = tuple(sorted({k[:2] for k in keys}))
+    tag_re = re.compile("|".join(map(re.escape, keys))) if keys else None
+    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS} if any(t in tags for t in TOOL_LITERAL_TAGS) else tags
+    own_keys = [k for k in own if k]
+    own_prefixes = tuple(sorted({k[:2] for k in own_keys})) if own is not tags else prefixes
+    own_re = re.compile("|".join(map(re.escape, own_keys))) if own is not tags and own_keys else (tag_re if own is tags else None)
+    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
+    if not marks:
+        unmark_re = None
+    elif tags is LITERAL_TAGS:
+        unmark_re = _THINK_MARK_RE
+    elif all(len(v) == 1 for v in marks):
+        unmark_re = re.compile(_compact_char_class(marks.keys()))
+    else:
+        unmark_re = re.compile("|".join(map(re.escape, marks)))
+    plan = (tags, prefixes, tag_re, own, own_prefixes, own_re, marks, unmark_re)
+    with _LITERAL_PLAN_LOCK:
+        for entry in _LITERAL_PLANS:
+            if entry[0] is tags:
+                return entry
+        if len(_LITERAL_PLANS) >= 8:
+            _LITERAL_PLANS.pop(0)
+        _LITERAL_PLANS.append(plan)
+    return plan
+
+
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+def _str_has_tag(text: str, prefixes: tuple[str, ...], tag_re) -> bool:
+    return tag_re is not None and any(p in text for p in prefixes) and tag_re.search(text) is not None
+
+
+def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, prefixes: tuple[str, ...] | None = None, tag_re=None):
     if isinstance(v, str):
+        if prefixes is not None and not _str_has_tag(v, prefixes, tag_re):
+            return v
         return _mark(v, tags)
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
+        return {k: _mark_deep(x, tags, prefixes, tag_re) for k, x in v.items()}
     if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
+        return [_mark_deep(x, tags, prefixes, tag_re) for x in v]
     return v
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS, prefixes: tuple[str, ...] | None = None, tag_re=None) -> bool:
     if isinstance(v, str):
+        if prefixes is not None:
+            return _str_has_tag(v, prefixes, tag_re)
         return any(tag in v for tag in tags)
     if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
+        return any(_has_tag(x, tags, prefixes, tag_re) for x in v.values())
     if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
+        return any(_has_tag(x, tags, prefixes, tag_re) for x in v)
     return False
 
 
@@ -670,28 +727,33 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    _, prefixes, tag_re, own, own_prefixes, own_re, _, _ = _literal_plan(tags)
+    if not _has_tag(messages, tags, prefixes, tag_re) and not _has_tag(tools, tags, prefixes, tag_re):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
     for m in messages:
+        is_asst = m.get("role") == "assistant"
+        mine, mp, mr = (own, own_prefixes, own_re) if is_asst else (tags, prefixes, tag_re)
+        if not any(k != "role" and _has_tag(v, mine, mp, mr) for k, v in m.items()):
+            out.append(m)
+            continue
         m = dict(m)
         content = m.get("content")
-        mine = own if m.get("role") == "assistant" else tags
         for k, v in m.items():
             if k != "role":
-                m[k] = _mark_deep(v, mine)
+                m[k] = _mark_deep(v, mine, mp, mr)
         if m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags)
             if kept is not None:
                 m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
+        if is_asst and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
             m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
                             _mark(content[j + len("</think>"):], own))
         out.append(m)
-    return out, _mark_deep(tools, tags), True
+    marked_tools = _mark_deep(tools, tags, prefixes, tag_re) if _has_tag(tools, tags, prefixes, tag_re) else tools
+    return out, marked_tools, True
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
@@ -700,8 +762,9 @@ _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    _, _, _, _, _, _, marks, mark_re = _literal_plan(tags)
+    if mark_re is None:
+        return prompt, []
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
