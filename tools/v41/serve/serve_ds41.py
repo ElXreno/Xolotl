@@ -16,6 +16,7 @@ swaps in V4.1's pieces (same shape as ~/AI/Strata-GLM/tools/glm/serve/serve_glm.
 
   serve_ds41.py --engine strata --config strata-ds41.json --port 8150
 """
+import bisect
 import hashlib
 import json
 import os
@@ -196,12 +197,135 @@ class Ds41Template:
                                    drop_thinking=not bool(kw.get("preserve_thinking")),
                                    reasoning_effort=_level(kw.get("reasoning_effort")))
         for marker in reference_markers:
-            prompt = prompt.replace(marker, E.IMAGE_PLACEHOLDER)
+            prompt, _ = _replace_prompt_literal(prompt, marker, E.IMAGE_PLACEHOLDER, is_special=True)
         if not add_generation_prompt:
             for s in GEN_SUFFIXES:
                 if prompt.endswith(s):
-                    return prompt[:-len(s)]
+                    cut = len(prompt) - len(s)
+                    if isinstance(prompt, E._Prompt):
+                        return E._Prompt(prompt[:cut], tuple(sp for sp in prompt.special_spans if sp[1] <= cut))
+                    return prompt[:cut]
         return prompt
+
+
+def _replace_prompt_literal(prompt: str, old: str, new: str, is_special: bool):
+    text = str(prompt)
+    starts = []
+    pos = 0
+    old_len = len(old)
+    while True:
+        idx = text.find(old, pos)
+        if idx < 0:
+            break
+        starts.append(idx)
+        pos = idx + old_len
+    if not starts:
+        return prompt, starts
+    out_text = text.replace(old, new)
+    if not isinstance(prompt, E._Prompt):
+        return out_text, starts
+    delta = len(new) - old_len
+    spans = []
+    for a, b in prompt.special_spans:
+        ka = bisect.bisect_left(starts, a)
+        kb = bisect.bisect_left(starts, b)
+        if ka == kb and (ka == 0 or starts[ka - 1] + old_len <= a):
+            spans.append((a + ka * delta, b + ka * delta))
+    if is_special and new:
+        new_len = len(new)
+        for i, s in enumerate(starts):
+            ns = s + i * delta
+            spans.append((ns, ns + new_len))
+        spans.sort()
+    return E._Prompt(out_text, tuple(spans)), starts
+
+
+def _contains_text(value, needle: str) -> bool:
+    if isinstance(value, str):
+        return needle in value
+    if isinstance(value, dict):
+        return any(k != "role" and _contains_text(v, needle) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_contains_text(v, needle) for v in value)
+    return False
+
+
+def _replace_text(value, old: str, new: str):
+    if isinstance(value, str):
+        return value.replace(old, new) if old in value else value
+    if isinstance(value, dict):
+        return {k: v if k == "role" else _replace_text(v, old, new) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_replace_text(v, old, new) for v in value]
+    return value
+
+
+def _special_pattern(tok):
+    pat = getattr(tok, "_special_re", None)
+    if pat is not None:
+        return pat
+    names = getattr(tok, "special_tokens", None) or getattr(tok, "SPECIALS", None) or ()
+    names = sorted((s for s in names if s), key=len, reverse=True)
+    if not names:
+        return None
+    return re.compile("|".join(re.escape(s) for s in names))
+
+
+def _prompt_plain_spans(text: str, special_spans, tok) -> list[tuple[int, int]]:
+    pat = _special_pattern(tok)
+    if pat is None:
+        return []
+    allowed = set(special_spans)
+    return [(m.start(), m.end()) for m in pat.finditer(text) if (m.start(), m.end()) not in allowed]
+
+
+_svc_encode_prompt = S.Service.encode_prompt
+
+
+def _encode_prompt_ds41(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    if not isinstance(self.template, Ds41Template):
+        return _svc_encode_prompt(self, messages, tools, kwargs, store=store)
+    enc_messages, enc_tools = messages, tools
+    lit_img_sentinel = None
+    if _contains_text(messages, E.IMAGE_PLACEHOLDER) or _contains_text(tools, E.IMAGE_PLACEHOLDER):
+        while True:
+            candidate = "[strata-ds41-lit-img-" + uuid.uuid4().hex + "]"
+            if not _contains_text(messages, candidate) and not _contains_text(tools, candidate):
+                lit_img_sentinel = candidate
+                break
+        enc_messages = _replace_text(messages, E.IMAGE_PLACEHOLDER, lit_img_sentinel)
+        enc_tools = _replace_text(tools, E.IMAGE_PLACEHOLDER, lit_img_sentinel)
+    prompt = self.render_prompt(enc_messages, enc_tools, kwargs)
+    if not isinstance(prompt, E._Prompt):
+        return _svc_encode_prompt(self, messages, tools, kwargs, store=store)
+    if lit_img_sentinel is not None:
+        prompt, _ = _replace_prompt_literal(prompt, lit_img_sentinel, E.IMAGE_PLACEHOLDER, is_special=False)
+    self.embeddings.snaps = None
+    cache_marker = kwargs.get(S.CACHE_MARK_KEY)
+    if cache_marker and cache_marker in prompt:
+        prompt, raw_offs = _replace_prompt_literal(prompt, cache_marker, "", is_special=False)
+        text = str(prompt)
+        plain = _prompt_plain_spans(text, prompt.special_spans, self.tok)
+        offs = [o - i * len(cache_marker) for i, o in enumerate(raw_offs)]
+        if self.prompts is not None and hasattr(self.prompts, "encode_at_offsets") and hasattr(self.tok, "encode_at_offsets"):
+            ids, pos = self.prompts.encode_at_offsets(text, offs[-4:], plain=plain, store=store)
+            self.embeddings.snaps = sorted(set(p for p in pos if 0 < p < len(ids)))
+            return ids
+        if hasattr(self.tok, "encode_at_offsets"):
+            ids, pos = self.tok.encode_at_offsets(text, offs[-4:], parse_special=True, plain=plain)
+            self.embeddings.snaps = sorted(set(p for p in pos if 0 < p < len(ids)))
+            return ids
+    else:
+        text = str(prompt)
+        plain = _prompt_plain_spans(text, prompt.special_spans, self.tok)
+    if self.prompts is not None:
+        return self.prompts.encode(text, plain, store)
+    if plain:
+        return self.tok.encode(text, parse_special=True, plain=plain)
+    return self.tok.encode(text, parse_special=True)
+
+
+S.Service.encode_prompt = _encode_prompt_ds41
 
 
 F.ChatTemplate = Ds41Template
